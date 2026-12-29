@@ -399,7 +399,11 @@ class HybridRuntime:
         if self.stopped or not isinstance(packet,dict):return
         did=packet.get("gwId")
         device=self.manager.device_map.get(did)
-        if not device or not self.local_capable(device):return
+        if not device:return
+        # A camera may deliberately lack native's support_local flag. Record
+        # exact-device broadcast evidence for the guided ONVIF setup without
+        # probing an existing camera's credentials or opening a second session.
+        if not self.local_capable(device) and not supports_provisioning(device):return
         try:target=Target(packet.get("ip"),str(packet.get("version")))
         except ValueError:return
         if did in self.entry.options.get(CONF_DEVICE_OPTIONS,{}) and self.entry.options[CONF_DEVICE_OPTIONS][did].get(CONF_LOCAL_HOST):return

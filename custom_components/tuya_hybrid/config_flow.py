@@ -291,7 +291,8 @@ class HybridOptionsFlow(OptionsFlow):
         errors={}
         if user_input is not None:
             host=user_input[CONF_LOCAL_HOST].strip()
-            if valid_host(host):
+            known=self.config_entry.runtime_data.manager.runtime.verified_targets.get(self.device_id)
+            if valid_host(host) and (known is None or known.host==host):
                 self.onvif_host=host
                 if matching_cameras(self.hass,host):return await self.async_step_onvif_select()
                 self.onvif_port=await discover_port(self.hass,host)
@@ -445,7 +446,11 @@ class HybridOptionsFlow(OptionsFlow):
             else:
                 device_options[self.device_id]={CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,"local_stream":stream,"local_camera_entity":camera}
                 return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
-        defaults=user_input or existing
+        defaults=dict(user_input or existing)
+        target=self.config_entry.runtime_data.manager.runtime.targets.get(self.device_id)
+        if target and not defaults.get(CONF_LOCAL_HOST):
+            defaults[CONF_LOCAL_HOST]=target.host
+            defaults[CONF_PROTOCOL]=target.protocol
         return self.async_show_form(step_id="local_endpoint",errors=errors,data_schema=probatio.Schema({
             probatio.Optional(CONF_LOCAL_HOST,default=defaults.get(CONF_LOCAL_HOST,"")):str,
             probatio.Required(CONF_PROTOCOL,default=defaults.get(CONF_PROTOCOL,"3.3")):selector.SelectSelector(selector.SelectSelectorConfig(options=sorted(ALLOWED_PROTOCOLS))),

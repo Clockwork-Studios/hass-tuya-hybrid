@@ -7,7 +7,7 @@ from types import MappingProxyType, SimpleNamespace
 from unittest.mock import patch
 from homeassistant.core import HomeAssistant
 from homeassistant import bootstrap,loader
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry,ConfigEntryState
 from homeassistant.helpers import entity_registry as er
 from tuya_sharing import CustomerDevice,DeviceFunction,DeviceStatusRange
 from custom_components.tuya_hybrid import coordinator,local_runtime,config_flow
@@ -102,8 +102,8 @@ async def main():
     async def connect(*args,**kwargs):
         return {"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera}[args[0]]
     async def discovery_start(self):
-        for did,ip in (("fixture-device","192.168.0.123"),("fixture-plug","192.168.0.124"),("fixture-ac","192.168.0.125")):
-            self.device_found({"gwId":did,"ip":ip,"version":"3.3"})
+        for did,ip in (("fixture-device","192.168.0.123"),("fixture-plug","192.168.0.124"),("fixture-ac","192.168.0.125"),("fixture-camera","192.168.0.126")):
+            self.device_found({"gwId":did,"ip":ip,"version":"3.4" if did=="fixture-camera" else "3.3"})
     def discovery_close(self):pass
     class FakeLogin:
         def qr_code(self,*args):return {"success":True,"result":{"qrcode":"synthetic-test-qr"}}
@@ -176,14 +176,19 @@ async def main():
         source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",
             state=SimpleNamespace(value="loaded"), runtime_data=SimpleNamespace(manager=manager),
             async_on_state_change=lambda fn: lambda:None)
+        def onvif_entry(entry_id,host,password):
+            return ConfigEntry(domain="onvif",entry_id=entry_id,title="Synthetic camera",data={"host":host,"port":835,"username":"admin","password":password},options={},source="user",unique_id=entry_id,version=1,minor_version=1,discovery_keys=MappingProxyType({}),subentries_data=None,state=ConfigEntryState.LOADED)
+        native_onvif=onvif_entry("onvif-fixture-local","192.168.0.126","SyntheticExisting927")
+        remote_onvif=onvif_entry("onvif-fixture-remote","192.168.1.126","SyntheticOther928")
         get_entries=hass.config_entries.async_entries
         get_entry=hass.config_entries.async_get_entry
         def entries(domain=None,*args,**kwargs):
             if domain=="tuya":return [source]
+            if domain=="onvif":return [native_onvif,remote_onvif]
             if domain=="localtuya":return [SimpleNamespace(data={"devices":{"fixture-camera":{"host":"192.168.0.126","protocol_version":"3.4","local_key":"1234567890123456"}}})]
             return get_entries(domain,*args,**kwargs)
         def one_entry(entry_id):
-            return source if entry_id==source.entry_id else get_entry(entry_id)
+            return {source.entry_id:source,native_onvif.entry_id:native_onvif,remote_onvif.entry_id:remote_onvif}.get(entry_id) or get_entry(entry_id)
         proto.is_connected=True;proto.values={"20":False,"21":500};proto.calls.clear()
         with patch.object(hass.config_entries,"async_entries",side_effect=entries),patch.object(hass.config_entries,"async_get_entry",side_effect=one_entry):
             flow=await hass.config_entries.flow.async_init("tuya_hybrid",context={"source":"user"})
@@ -211,6 +216,7 @@ async def main():
             runtime=borrowed.runtime_data.manager.runtime
             assert "fixture-remote" not in borrowed.runtime_data.manager.device_map
             assert "fixture-camera" not in borrowed.runtime_data.manager.device_map
+            assert runtime.targets["fixture-camera"].host=="192.168.0.126"
             # Configured camera endpoint must match the exact existing LocalTuya
             # ID/address/protocol, never just a similar name.
             flow=await hass.config_entries.options.async_init(borrowed.entry_id)
@@ -238,6 +244,54 @@ async def main():
             assert camera.values["237"] is True and camera.values["238"] is True
             assert camera.calls==[{"237":True},{"239":"redacted"}] and "239" not in sess.raw
             print("Secure ONVIF enable/rotate fixture, rejection rollback and credential redaction verified",flush=True)
+            # Exercise the actual HA OptionsFlow entry point for exact host
+            # discovery, explicit credential view, and confirmed provisioning.
+            from custom_components.tuya_hybrid import onvif_wizard
+            from unittest.mock import AsyncMock
+            from homeassistant.helpers import entity_registry as er2
+            registry=er2.async_get(hass)
+            local=registry.async_get_or_create("camera","onvif","local-native-profile",config_entry=native_onvif,suggested_object_id="fixture_local_profile")
+            remote=registry.async_get_or_create("camera","onvif","remote-native-profile",config_entry=remote_onvif,suggested_object_id="fixture_remote_profile")
+            hass.states.async_set(local.entity_id,"idle",{"friendly_name":"Fixture local ONVIF"})
+            hass.states.async_set(remote.entity_id,"idle",{"friendly_name":"Fixture remote ONVIF"})
+            assert onvif_wizard.matching_cameras(hass,"192.168.0.126")==[(local.entity_id,"Fixture local ONVIF")]
+            assert onvif_wizard.bound_entry(hass,"192.168.0.126",remote.entity_id) is None
+            assert len(onvif_wizard.generate_password())==20 and onvif_wizard.generate_password()!=onvif_wizard.generate_password()
+            async def camera_menu():
+                f=await hass.config_entries.options.async_init(borrowed.entry_id)
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"device"})
+                return await hass.config_entries.options.async_configure(f["flow_id"],{"device_id":"fixture-camera"})
+            f=await camera_menu()
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"find_onvif"})
+            assert f["step_id"]=="find_onvif"
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"host":"192.168.0.126"})
+            assert f["step_id"]=="onvif_select"
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"local_camera_entity":local.entity_id})
+            assert f["type"]=="create_entry"
+            await asyncio.sleep(0.4);await hass.async_block_till_done()
+            assert borrowed.options["device_options"]["fixture-camera"]["local_camera_entity"]==local.entity_id
+            assert "SyntheticExisting927" not in repr(dict(borrowed.options))
+            f=await camera_menu()
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"view_onvif_credentials"})
+            assert f["step_id"]=="view_onvif_credentials"
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{})
+            assert f["step_id"]=="camera_menu"
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"secure_onvif"})
+            assert f["step_id"]=="secure_onvif"
+            camera.calls.clear()
+            creds={"username":"admin","port":835,"current_password":"SyntheticExisting927","new_password":"SyntheticSecurePass928","confirm":False}
+            f=await hass.config_entries.options.async_configure(f["flow_id"],creds)
+            assert f["step_id"]=="secure_onvif" and f["errors"]["base"]=="secure_confirm" and not camera.calls
+            creds["confirm"]=True
+            with patch.object(onvif_wizard,"reconfigure_native_onvif",AsyncMock(return_value=[(local.entity_id,"Fixture local ONVIF")])) as rotate:
+                f=await hass.config_entries.options.async_configure(f["flow_id"],creds)
+                assert rotate.await_count==1
+                assert f["step_id"]=="onvif_select" and camera.calls==[{"239":"redacted"}]
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"local_camera_entity":local.entity_id})
+                assert f["type"]=="create_entry"
+            assert "SyntheticSecurePass928" not in repr(dict(borrowed.options))
+            print("ONVIF GUI exact-host auto-link, credential viewing, explicit consent and native reconnect verified",flush=True)
+            await asyncio.sleep(0.3);await hass.async_block_till_done()
             assert await hass.config_entries.async_unload(borrowed.entry_id)
             assert not manager.listeners
             print("Borrowed account: QR-free setup, independent state, local write and detach verified",flush=True)
