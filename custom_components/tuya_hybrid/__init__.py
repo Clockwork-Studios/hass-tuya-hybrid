@@ -1,6 +1,7 @@
 """Support for Tuya Smart devices."""
 
 import logging
+import re
 
 from tuya_sharing import Manager
 
@@ -109,7 +110,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
         allowed=set(manager.device_map)
         registry=er.async_get(hass)
         for device_entry in dr.async_entries_for_config_entry(device_registry,entry.entry_id):
-            ids={did for domain,did in device_entry.identifiers if domain==DOMAIN}
+            ids={parent_tuya_id(did) for domain,did in device_entry.identifiers if domain==DOMAIN}
             if not ids or ids&allowed:continue
             # Remove Hybrid's auto-created stale entity records only. Never
             # touch another account, native Tuya, LocalTuya or ONVIF.
@@ -140,6 +141,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     )
 
 
+def parent_tuya_id(device_id):
+    return re.sub(r"_channel_\d+$","",device_id)
+
+
 async def cleanup_device_registry(
     hass: HomeAssistant, device_manager: Manager, entry: TuyaConfigEntry
 ) -> None:
@@ -149,7 +154,7 @@ async def cleanup_device_registry(
         device_registry, entry.entry_id
     ):
         for item in device_entry.identifiers:
-            if item[0] == DOMAIN and item[1] not in getattr(device_manager,"raw",device_manager).device_map:
+            if item[0] == DOMAIN and parent_tuya_id(item[1]) not in getattr(device_manager,"raw",device_manager).device_map:
                 device_registry.async_remove_device(device_entry.id)
                 break
 
