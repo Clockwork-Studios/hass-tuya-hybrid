@@ -60,6 +60,20 @@ class FakeProtocol:
     async def set_dps(self,values):self.calls.append(values.copy());self.values.update(values);return True
     async def close(self):self.is_connected=False
 
+class CameraProtocol(FakeProtocol):
+    def __init__(self):
+        super().__init__({"105":False,"134":True,"237":False,"238":False})
+        self.rotate_fail=False
+    async def set_dps(self,values):
+        self.calls.append({k:"redacted" if k=="239" else v for k,v in values.items()})
+        if "239" in values:
+            payload=json.loads(values["239"])
+            assert set(payload)=={"oldpwd","newpwd"}
+            if self.rotate_fail:return {"dps":{"239":'{"res":"failed","errcode":1}'}}
+            self.values["238"]=True
+            return {"dps":{"239":'{"res":"ok"}'}}
+        self.values.update(values);return True
+
 async def main():
     from custom_components.tuya_hybrid.wire.discovery import discovery_endpoints, discovery_packet, decrypt_udp
     packet=discovery_packet("192.168.12.2")
@@ -81,7 +95,7 @@ async def main():
     assert observed==[(CMDType.STATUS,False),(CMDType.CONTROL_NEW,True)]
     print("3.5 independent sequence control acknowledgement verified without request replay",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
-    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=FakeProtocol({"105":False,"134":True})
+    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=CameraProtocol()
     def initialize(listener):
         register_tuya_quirks()
         listener.manager=manager
@@ -202,6 +216,8 @@ async def main():
             flow=await hass.config_entries.options.async_init(borrowed.entry_id)
             flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"next_step_id":"device"})
             flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"device_id":"fixture-camera"})
+            assert flow["step_id"]=="camera_menu"
+            flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"next_step_id":"local_endpoint"})
             flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"host":"192.168.0.126","protocol":"3.4","transport_mode":"local_only","local_stream":"","local_camera_entity":""})
             assert flow["type"]=="create_entry"
             await asyncio.sleep(0.4);await hass.async_block_till_done()
@@ -211,6 +227,17 @@ async def main():
             assert "fixture-camera" in runtime.verified_targets and cam.status["basic_private"] is False
             assert not camera.calls
             print("Exact camera product profile and borrowed existing endpoint: local reads, no writes",flush=True)
+            sess=runtime.sessions["fixture-camera"]
+            assert sess.onvif_provisioning_available()
+            camera.rotate_fail=True
+            assert (await sess.provision_onvif("old","SyntheticSecurePass927")).value=="incorrect_current_password"
+            assert camera.values["237"] is False
+            assert camera.calls==[{"237":True},{"239":"redacted"},{"237":False}]
+            camera.calls.clear();camera.rotate_fail=False
+            assert (await sess.provision_onvif("old","SyntheticSecurePass927")).value=="changed"
+            assert camera.values["237"] is True and camera.values["238"] is True
+            assert camera.calls==[{"237":True},{"239":"redacted"}] and "239" not in sess.raw
+            print("Secure ONVIF enable/rotate fixture, rejection rollback and credential redaction verified",flush=True)
             assert await hass.config_entries.async_unload(borrowed.entry_id)
             assert not manager.listeners
             print("Borrowed account: QR-free setup, independent state, local write and detach verified",flush=True)

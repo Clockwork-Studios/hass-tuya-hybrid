@@ -15,6 +15,7 @@ from .hybrid_state import HybridState
 from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
 from .native_account_adapter import NativeCloudSender
 from .local_profiles import explicit_profile
+from .onvif_provision import supports_provisioning,encode_password_change,parse_password_response,PasswordOutcome
 from .const import TUYA_HA_SIGNAL_UPDATE_ENTITY
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.storage import Store
@@ -92,10 +93,24 @@ class Session:
     last_read:float=0.0
     closed:bool=False
     last_error:str|None=None
+    camera_reply:Any=None
+    camera_reply_event:Any=None
+
+    def record_raw(self,status):
+        if supports_provisioning(self.device):
+            status=dict(status)
+            reply=status.pop("239",status.pop(239,None))
+            if self.camera_reply_event is not None and reply is not None:
+                outcome=parse_password_response(reply)
+                if outcome!=PasswordOutcome.UNKNOWN:
+                    self.camera_reply=outcome
+                    self.camera_reply_event.set()
+        self.raw.update(status)
+        return status
 
     def status_updated(self,status):
         if isinstance(status,dict) and not self.closed:
-            self.raw.update(status)
+            status=self.record_raw(status)
             if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
 
     def disconnected(self,exc=None):
@@ -115,10 +130,14 @@ class Session:
             self.protocol=await asyncio.wait_for(pytuya.connect(
                 self.target.host,self.device.id,key,float(self.target.protocol),False,listener=self),8)
             strategy=self.runtime.effective_strategy(self.device)
-            self.protocol.add_dps_to_request([int(k) for k in strategy if str(k).isdigit()])
+            requested=[int(k) for k in strategy if str(k).isdigit()]
+            if supports_provisioning(self.device) and self.runtime.explicit_target(self.device):
+                requested.extend([237,238,240])
+                self.protocol.sensitive_dps={"239"}
+            self.protocol.add_dps_to_request(requested)
             status=await asyncio.wait_for(self.protocol.status_fresh(),8)
             if not isinstance(status,dict) or not status:raise ValueError("No local status")
-            self.raw.update(status)
+            status=self.record_raw(status)
             schemas=derive_raw_schemas(self.device,self.raw,strategy)
             self.mapping=build_strategy_map(support_local=bool(strategy),local_strategy=strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
             if not self.mapping.bindings and not self.mapping.decoders:
@@ -138,7 +157,7 @@ class Session:
             try:
                 result=await asyncio.wait_for(self.protocol.status_fresh(),8)
                 if isinstance(result,dict):
-                    self.raw.update(result)
+                    result=self.record_raw(result)
                     self.last_read=time.monotonic()
                     if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(result))
                     else:await self.close_protocol()
@@ -167,7 +186,7 @@ class Session:
                     raise ConnectionError("Local connection closed")
                 status=await asyncio.wait_for(self.protocol.status_fresh(),8)
                 if isinstance(status,dict) and status:
-                    self.raw.update(status);self.last_read=time.monotonic()
+                    status=self.record_raw(status);self.last_read=time.monotonic()
                     if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
                     all_match=all(status.get(str(k),status.get(k))==v for k,v in values.items())
                     observed_change=any(before.get(str(k),before.get(k))!=v for k,v in values.items())
@@ -179,6 +198,58 @@ class Session:
                 await self.close_protocol()
             return Receipt("local",Delivery.UNKNOWN,"Local delivery or fresh readback not confirmed")
 
+    def onvif_provisioning_available(self):
+        return (supports_provisioning(self.device) and self.runtime.explicit_target(self.device)
+                and self.mapping is not None and type(self.raw.get("237",self.raw.get(237))) is bool
+                and type(self.raw.get("238",self.raw.get(238))) is bool)
+
+    async def provision_onvif(self,current,new):
+        """Explicit local credential provisioning: one write, documented reply.
+        Call only from the confirmed admin setup flow; never as discovery.
+        """
+        payload=encode_password_change(current,new,self.device.id)
+        async with self.lock:
+            if not await self.ensure() or not self.onvif_provisioning_available():
+                return PasswordOutcome.UNKNOWN
+            try:
+                fresh=self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                original=fresh.get("237",fresh.get(237))
+                if type(original) is not bool or type(fresh.get("238",fresh.get(238))) is not bool:return PasswordOutcome.UNKNOWN
+            except Exception:return PasswordOutcome.UNKNOWN
+            enabled_here=False
+            outcome=PasswordOutcome.UNKNOWN
+            try:
+                if original is False:
+                    await asyncio.wait_for(self.protocol.set_dps({"237":True}),8)
+                    fresh=self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                    enabled_here=fresh.get("237",fresh.get(237)) is True
+                    if not enabled_here:return PasswordOutcome.UNKNOWN
+                self.camera_reply_event=asyncio.Event();self.camera_reply=None
+                try:
+                    result=await asyncio.wait_for(self.protocol.set_dps({"239":payload}),8)
+                    if isinstance(result,dict) and isinstance(result.get("dps"),dict):
+                        self.record_raw(result["dps"])
+                except Exception:
+                    # A missing transport acknowledgement is not proof of a
+                    # failed credential change. Never send the write again.
+                    pass
+                if self.camera_reply is None:
+                    try:await asyncio.wait_for(self.camera_reply_event.wait(),4)
+                    except TimeoutError:pass
+                outcome=self.camera_reply or PasswordOutcome.UNKNOWN
+                return outcome
+            except Exception:return PasswordOutcome.UNKNOWN
+            finally:
+                self.camera_reply_event=None;self.camera_reply=None
+                if original is False and outcome!=PasswordOutcome.CHANGED:
+                    # Restore the previous disabled ONVIF state if securing a
+                    # newly enabled endpoint could not be verified.
+                    try:
+                        fresh=self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                        if fresh.get("237",fresh.get(237)) is True:
+                            await asyncio.wait_for(self.protocol.set_dps({"237":False}),8)
+                            self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                    except Exception:pass
     async def close_protocol(self):
         proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0
         if proto:

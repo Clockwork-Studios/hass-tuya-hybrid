@@ -1587,10 +1587,87 @@
           "local_stream": "Optional local RTSP URL (sensitive)",
           "local_camera_entity": "Existing local ONVIF camera entity (optional)"
         }
+      },
+      "camera_menu": {
+        "title": "Local camera setup",
+        "menu_options": {
+          "find_onvif": "Discover or set up ONVIF",
+          "view_onvif_credentials": "View or generate ONVIF credentials",
+          "local_endpoint": "Manual endpoint and transport",
+          "secure_onvif": "Enable and secure ONVIF / change camera password"
+        }
+      },
+      "find_onvif": {
+        "title": "Find local ONVIF camera",
+        "description": "Match this verified LAN address with native ONVIF profiles, or configure a new native ONVIF entry.",
+        "data": {
+          "host": "Camera LAN address"
+        }
+      },
+      "onvif_select": {
+        "title": "Select local camera profile",
+        "description": "Confirm the ONVIF profile to use for local video. The existing camera configuration is unchanged.",
+        "data": {
+          "local_camera_entity": "ONVIF camera"
+        }
+      },
+      "onvif_credentials": {
+        "title": "Configure ONVIF connection",
+        "description": "Enable ONVIF in your camera settings if needed and enter its local ONVIF credentials. They are retained by the native ONVIF integration rather than copied to Hybrid.",
+        "data": {
+          "port": "ONVIF port",
+          "username": "Username",
+          "password": "Password"
+        }
+      },
+      "view_onvif_credentials": {
+        "title": "View existing ONVIF credentials",
+        "description": "Copy the existing password for another trusted local application. Editing these fields does not change the camera; return to setup for credential changes.",
+        "data": {
+          "username": "Username",
+          "password": "Existing password"
+        }
+      },
+      "generate_onvif_password": {
+        "title": "Generate local camera password",
+        "description": "Copy this randomly generated password and set it in your camera settings before connecting. This page does not change any camera credentials.",
+        "data": {
+          "password": "Suggested secure password"
+        }
+      },
+      "secure_onvif": {
+        "title": "Secure local ONVIF",
+        "description": "Save the new password in your password manager first. This explicitly enables ONVIF if it is off and changes the camera password. Existing clients will need the new credentials. If the change cannot be verified, a newly enabled endpoint is reverted where possible. Do not repeat an uncertain password change blindly.",
+        "data": {
+          "username": "ONVIF username",
+          "port": "ONVIF port",
+          "current_password": "Current camera password",
+          "new_password": "New password (copy before continuing)",
+          "confirm": "I saved the new password and authorize this camera change"
+        }
+      },
+      "secure_onvif_unavailable": {
+        "title": "Camera provisioning unavailable",
+        "description": "The camera must have a verified local connection and advertise the reviewed ONVIF capability and password-changed datapoints. Use its vendor settings when direct provisioning cannot be verified."
+      },
+      "secure_onvif_reconnect": {
+        "title": "Finish connecting ONVIF",
+        "description": "The camera reports its password changed, but Home Assistant could not verify the new connection. Use the saved new password to reconnect; do not rotate it again."
+      },
+      "secure_onvif_unknown": {
+        "title": "Password change not confirmed",
+        "description": "The camera did not confirm the operation. Try the saved new password through ONVIF before making any further changes. No password write was repeated."
       }
     },
     "error": {
-      "invalid_local_endpoint": "Use a private IPv4 address, supported protocol and private RTSP URL."
+      "invalid_local_endpoint": "Use a private IPv4 address, supported protocol and private RTSP URL.",
+      "onvif_unavailable": "The selected matching local ONVIF stream is not available.",
+      "onvif_setup_failed": "The native ONVIF setup did not succeed. Verify ONVIF is enabled, port and camera credentials.",
+      "secure_confirm": "Confirm you saved the new password before continuing.",
+      "invalid_password": "Choose a distinct strong password accepted by your camera.",
+      "onvif_old_password": "The camera rejected the current password.",
+      "onvif_rotate_failed": "The camera rejected the password change.",
+      "onvif_rotate_unknown": "The camera did not confirm the password change."
     }
   }
 }

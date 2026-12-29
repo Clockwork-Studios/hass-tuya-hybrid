@@ -5,11 +5,20 @@ s=importlib.import_module("hybrid_fixture_core.native_strategy")
 a=importlib.import_module("hybrid_fixture_core.native_account_adapter")
 h=importlib.import_module("hybrid_fixture_core.hybrid_transport")
 st=importlib.import_module("hybrid_fixture_core.hybrid_state")
+onvif=importlib.import_module("hybrid_fixture_core.onvif_provision")
 
 def strategy(code,kind="default",mapping=None,t="Boolean",values=None):
  return {"status_code":code,"value_convert":kind,"config_item":{"statusFormat":json.dumps({code:"$"}),"valueType":t,"valueDesc":json.dumps(values or {}),"enumMappingMap":{k:{"value":v} for k,v in (mapping or {}).items()}}}
 def meta(t,values=None):return {"type":t,"values":json.dumps(values or {})}
 class NativeStrategy(unittest.IsolatedAsyncioTestCase):
+ def test_secure_camera_password_protocol(self):
+  self.assertEqual(json.loads(onvif.encode_password_change("old","SyntheticSecurePass927", "device-id")),{"oldpwd":"old","newpwd":"SyntheticSecurePass927"})
+  for unsafe in ("cloud-device-id","short","old"):
+   with self.assertRaises(ValueError):onvif.encode_password_change("old",unsafe,"cloud-device-id")
+  self.assertEqual(onvif.parse_password_response('{"res":"ok"}'),onvif.PasswordOutcome.CHANGED)
+  self.assertEqual(onvif.parse_password_response('{"res":"failed","errcode":1}'),onvif.PasswordOutcome.INVALID_CURRENT)
+  self.assertEqual(onvif.parse_password_response('{"res":"failed","errcode":2}'),onvif.PasswordOutcome.INVALID_FORMAT)
+  self.assertEqual(onvif.parse_password_response('{"oldpwd":"secret","newpwd":"secret"}'),onvif.PasswordOutcome.UNKNOWN)
  def test_identity_range(self):
   raw=s.RawSchema(2,"Integer","rw",{"min":15,"max":31,"step":1})
   m=s.build_strategy_map(support_local=True,local_strategy={2:strategy("temp_set",t="Integer",values=raw.schema)},raw_schemas=[raw],functions={"temp_set":meta("Integer",raw.schema)},status_ranges={"temp_set":meta("Integer",raw.schema)})

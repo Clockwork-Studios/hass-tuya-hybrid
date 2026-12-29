@@ -586,12 +586,14 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 return
 
             if dps_payload := decoded_message.get("dps"):
+                sensitive=getattr(self,"sensitive_dps",set())
+                cache_payload={k:v for k,v in dps_payload.items() if str(k) not in sensitive}
                 if cid := decoded_message.get("cid"):
                     self.dps_cache.setdefault(cid, {})
-                    self.dps_cache[cid].update(dps_payload)
+                    self.dps_cache[cid].update(cache_payload)
                 else:
                     self.dps_cache.setdefault("parent", {})
-                    self.dps_cache["parent"].update(dps_payload)
+                    self.dps_cache["parent"].update(cache_payload)
 
             listener = self.listener and self.listener()
             if listener is not None:

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.3 (development, isolated testing)
+
+- Guided ONVIF matching by verified address, native onboarding and local profile selection.
+- Explicit admin credential viewing/copying and randomly generated strong passwords, never derived from a device ID.
+- Reviewed SC013HA local ONVIF enable and credential rotation protocol, requiring explicit confirmation, actual capability reads, one password write, native authentication verification, and restoration of a newly enabled endpoint when securing it fails.
+- Synthetic native HA tests cover password result parsing, rejected-password rollback, local-only behavior, and credential redaction. Actual camera password rotation has not been trialled.
+
 ## 0.1.2 (development)
 
 - Handle authenticated Tuya 3.5 control acknowledgements with independent response sequence numbers without replaying writes.

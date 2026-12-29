@@ -262,6 +262,10 @@ class HybridOptionsFlow(OptionsFlow):
     async def async_step_device(self,user_input=None):
         if user_input is not None:
             self.device_id=user_input["device_id"]
+            raw=self.config_entry.runtime_data.manager.raw
+            device=raw.device_map.get(self.device_id)
+            if device and device.category in ("sp","cdsxj","dghsxj"):
+                return await self.async_step_camera_menu()
             return await self.async_step_local_endpoint()
         runtime=getattr(self.config_entry,"runtime_data",None)
         manager=getattr(runtime,"manager",None)
@@ -272,6 +276,145 @@ class HybridOptionsFlow(OptionsFlow):
             choice=selector.SelectSelector(selector.SelectSelectorConfig(options=choices,mode=selector.SelectSelectorMode.DROPDOWN))
         else:choice=str
         return self.async_show_form(step_id="device",data_schema=probatio.Schema({probatio.Required("device_id"):choice}))
+
+    async def async_step_camera_menu(self,user_input=None):
+        return self.async_show_menu(step_id="camera_menu",menu_options=["find_onvif","view_onvif_credentials","secure_onvif","local_endpoint"])
+
+    def _known_onvif_host(self):
+        runtime=self.config_entry.runtime_data.manager.runtime
+        target=runtime.targets.get(self.device_id)
+        return target.host if target else self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get(CONF_LOCAL_HOST,"")
+
+    async def async_step_find_onvif(self,user_input=None):
+        from .local_runtime import valid_host
+        from .onvif_wizard import matching_cameras,discover_port
+        errors={}
+        if user_input is not None:
+            host=user_input[CONF_LOCAL_HOST].strip()
+            if valid_host(host):
+                self.onvif_host=host
+                if matching_cameras(self.hass,host):return await self.async_step_onvif_select()
+                self.onvif_port=await discover_port(self.hass,host)
+                return await self.async_step_onvif_credentials()
+            errors["base"]="invalid_local_endpoint"
+        return self.async_show_form(step_id="find_onvif",errors=errors,data_schema=probatio.Schema({
+            probatio.Required(CONF_LOCAL_HOST,default=self._known_onvif_host()):str
+        }))
+
+    async def async_step_onvif_select(self,user_input=None):
+        from .onvif_wizard import matching_cameras
+        choices=matching_cameras(self.hass,self.onvif_host)
+        errors={}
+        if user_input:
+            source=user_input["local_camera_entity"]
+            if source not in dict(choices):errors["base"]="onvif_unavailable"
+            else:
+                options=self.config_entry.options;all_devices=dict(options.get(CONF_DEVICE_OPTIONS,{}))
+                existing=dict(all_devices.get(self.device_id,{}))
+                existing["local_camera_entity"]=source
+                # Existing stream binding must not force creation of another
+                # native device or change its credentials or privacy mode.
+                all_devices[self.device_id]=existing
+                return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:all_devices})
+        if not choices:return await self.async_step_onvif_credentials()
+        opts=[selector.SelectOptionDict(value=k,label=v) for k,v in choices]
+        field=probatio.Required("local_camera_entity",default=choices[0][0]) if len(choices)==1 else probatio.Required("local_camera_entity")
+        return self.async_show_form(step_id="onvif_select",errors=errors,data_schema=probatio.Schema({
+            field:selector.SelectSelector(selector.SelectSelectorConfig(options=opts,mode=selector.SelectSelectorMode.DROPDOWN))
+        }))
+
+    async def async_step_onvif_credentials(self,user_input=None):
+        from .onvif_wizard import setup_native_onvif
+        errors={}
+        if user_input is not None:
+            try:
+                choices=await setup_native_onvif(self.hass,self.onvif_host,int(user_input["port"]),user_input.get("username",""),user_input.get("password",""))
+            except Exception:choices=[]
+            if choices:return await self.async_step_onvif_select()
+            errors["base"]="onvif_setup_failed"
+        return self.async_show_form(step_id="onvif_credentials",errors=errors,data_schema=probatio.Schema({
+            probatio.Required("port",default=getattr(self,"onvif_port",80)):int,
+            probatio.Optional("username",default="admin"):str,
+            probatio.Optional("password",default=""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+        }))
+
+    async def async_step_view_onvif_credentials(self,user_input=None):
+        """Admin-only, explicit view/copy of the exact matching native entry."""
+        from .onvif_wizard import bound_entry,generate_password
+        host=self._known_onvif_host()
+        source=self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get("local_camera_entity")
+        native=bound_entry(self.hass,host,source)
+        if user_input is not None:return await self.async_step_camera_menu()
+        if native:
+            return self.async_show_form(step_id="view_onvif_credentials",data_schema=probatio.Schema({
+                probatio.Optional("username",default=native.data.get("username","")):str,
+                probatio.Optional("password",default=native.data.get("password","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+            }))
+        # No password is known/retrievable for an unconfigured camera. Give
+        # the admin an actual random default to set on their camera.
+        return self.async_show_form(step_id="generate_onvif_password",data_schema=probatio.Schema({
+            probatio.Optional("password",default=generate_password()):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+        }))
+
+    async def async_step_generate_onvif_password(self,user_input=None):
+        return await self.async_step_camera_menu()
+
+    async def async_step_secure_onvif(self,user_input=None):
+        from .onvif_wizard import bound_entry,generate_password,setup_native_onvif,reconfigure_native_onvif
+        from .onvif_provision import PasswordOutcome
+        runtime=self.config_entry.runtime_data.manager.runtime
+        sess=runtime.sessions.get(self.device_id)
+        host=self._known_onvif_host()
+        if not sess or not sess.onvif_provisioning_available():
+            return self.async_show_form(step_id="secure_onvif_unavailable")
+        existing=self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get("local_camera_entity")
+        native=bound_entry(self.hass,host,existing)
+        if not hasattr(self,"generated_new_password"):self.generated_new_password=generate_password()
+        errors={}
+        if user_input is not None:
+            if not user_input.get("confirm"):errors["base"]="secure_confirm"
+            else:
+                new=user_input.get("new_password","")
+                try:outcome=await sess.provision_onvif(user_input.get("current_password",""),new)
+                except ValueError:errors["base"]="invalid_password";outcome=None
+                if outcome==PasswordOutcome.CHANGED:
+                    self.onvif_host=host
+                    port=int(user_input["port"])
+                    username=user_input.get("username","admin")
+                    try:
+                        if native:choices=await reconfigure_native_onvif(self.hass,native,host,port,username,new)
+                        else:choices=await setup_native_onvif(self.hass,host,port,username,new)
+                    except Exception:choices=[]
+                    if choices:return await self.async_step_onvif_select()
+                    # Password changed per camera report. Do not rotate again
+                    # on failure; the saved new credential can be used to
+                    # complete native setup/reconfigure.
+                    return self.async_show_form(step_id="secure_onvif_reconnect")
+                elif outcome is not None:
+                    errors["base"]={
+                        PasswordOutcome.INVALID_CURRENT:"onvif_old_password",
+                        PasswordOutcome.INVALID_FORMAT:"invalid_password",
+                        PasswordOutcome.REJECTED:"onvif_rotate_failed",
+                        PasswordOutcome.UNKNOWN:"onvif_rotate_unknown",
+                    }[outcome]
+                    if outcome==PasswordOutcome.UNKNOWN:
+                        return self.async_show_form(step_id="secure_onvif_unknown")
+        return self.async_show_form(step_id="secure_onvif",errors=errors,data_schema=probatio.Schema({
+            probatio.Optional("username",default=native.data.get("username","admin") if native else "admin"):str,
+            probatio.Required("port",default=int(native.data.get("port",80)) if native else 80):int,
+            probatio.Optional("current_password",default=native.data.get("password","") if native else ""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            probatio.Required("new_password",default=self.generated_new_password):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            probatio.Required("confirm",default=False):bool
+        }))
+
+    async def async_step_secure_onvif_unavailable(self,user_input=None):
+        return await self.async_step_camera_menu()
+
+    async def async_step_secure_onvif_reconnect(self,user_input=None):
+        return await self.async_step_camera_menu()
+
+    async def async_step_secure_onvif_unknown(self,user_input=None):
+        return await self.async_step_camera_menu()
 
     async def async_step_local_endpoint(self,user_input=None):
         options=self.config_entry.options
