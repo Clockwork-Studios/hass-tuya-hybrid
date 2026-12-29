@@ -2,6 +2,7 @@
   "domain": "tuya_hybrid",
   "name": "Tuya Hybrid",
   "after_dependencies": [
+    "onvif",
     "tuya"
   ],
   "categories": [
