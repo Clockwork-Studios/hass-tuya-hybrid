@@ -31,5 +31,5 @@
     "tuya-device-handlers>=2026.12.2",
     "tuya-device-sharing-sdk>=0.2.15"
   ],
-  "version": "0.1.4"
+  "version": "0.1.5"
 }

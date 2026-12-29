@@ -66,6 +66,7 @@ class Receipt:
     transport: str
     delivery: Delivery
     detail: str = ""
+    readback_attempted: bool = False
 
 
 LocalSender = Callable[[Mapping[int, Any]], Awaitable[Receipt]]

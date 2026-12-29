@@ -31,6 +31,7 @@ CONF_LOCAL_HOST="host"
 CONF_PROTOCOL="protocol"
 CONF_MODE="transport_mode"
 ALLOWED_PROTOCOLS={"3.1","3.2","3.3","3.4","3.5"}
+COMMAND_SETTLE_DELAY=0.8
 
 
 def valid_host(host):
@@ -181,24 +182,38 @@ class Session:
             except Exception as exc:
                 send_error=type(exc).__name__
                 self.last_error=send_error
-            # Failed/absent write ACK can occur even when the device accepted
-            # the packet. A single read-only fresh query is safe; never replay.
-            try:
-                if self.protocol is None or not self.protocol.is_connected:
-                    raise ConnectionError("Local connection closed")
-                status=await asyncio.wait_for(self.protocol.status_fresh(),8)
-                if isinstance(status,dict) and status:
-                    status=self.record_raw(status);self.last_read=time.monotonic()
-                    if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
-                    all_match=all(status.get(str(k),status.get(k))==v for k,v in values.items())
-                    observed_change=any(before.get(str(k),before.get(k))!=v for k,v in values.items())
-                    if all_match and (send_error is None or observed_change):
-                        self.last_error=None
-                        return Receipt("local",Delivery.CONFIRMED,"Fresh local readback matches")
-            except Exception as exc:
-                self.last_error=send_error or type(exc).__name__
-                await self.close_protocol()
-            return Receipt("local",Delivery.UNKNOWN,"Local delivery or fresh readback not confirmed")
+            # An absent ACK, slow device or unchanged first read does not
+            # establish that a write failed. Allow it to settle, then query
+            # real state. Never resend the action, even after reconnecting.
+            # Keep the device lock until these bounded readbacks finish.
+            for attempt in range(2):
+                if send_error is not None or attempt:
+                    await asyncio.sleep(COMMAND_SETTLE_DELAY)
+                if self.closed or self.runtime.stopped:
+                    break
+                try:
+                    if self.protocol is None or not self.protocol.is_connected:
+                        if not await self.ensure():
+                            continue
+                    status=await asyncio.wait_for(self.protocol.status_fresh(),8)
+                    if isinstance(status,dict) and status:
+                        status=self.record_raw(status);self.last_read=time.monotonic()
+                        if self.mapping:
+                            self.runtime.observe_local(self.device,self.mapping.decode_status(status))
+                        all_match=all(status.get(str(k),status.get(k))==v for k,v in values.items())
+                        observed_change=any(before.get(str(k),before.get(k))!=v for k,v in values.items())
+                        if all_match:
+                            # A same-state match proves the displayed state,
+                            # but a missing ACK doesn't prove command delivery.
+                            self.last_error=None
+                            if send_error is None or observed_change:
+                                return Receipt("local",Delivery.CONFIRMED,"Fresh local readback matches",readback_attempted=True)
+                            return Receipt("local",Delivery.UNKNOWN,"Requested state already matches fresh readback",readback_attempted=True)
+                except Exception as exc:
+                    self.last_error=send_error or type(exc).__name__
+                    await self.close_protocol()
+            self.last_error=send_error or "ReadbackMismatch"
+            return Receipt("local",Delivery.UNKNOWN,"Local delivery or fresh readback not confirmed",readback_attempted=True)
 
     def onvif_provisioning_available(self):
         return (supports_provisioning(self.device) and self.runtime.explicit_target(self.device)
@@ -497,7 +512,19 @@ class HybridRuntime:
                 return await sess.send(values)
             cloud=NativeCloudSender(device.id,self.manager.send_commands,self.hass.async_add_executor_job,lambda:bool(getattr(device,"online",False) and getattr(self.manager,"cloud_ready",True)))
             router=Router(policy,sess.mapping.bindings if sess and sess.mapping else (),local_send,cloud,set(device.function))
-            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=device.id in self.verified_targets,cloud_capable=bool(getattr(device,"online",False) and getattr(self.manager,"cloud_ready",True)))
+            receipt=await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=device.id in self.verified_targets,cloud_capable=bool(getattr(device,"online",False) and getattr(self.manager,"cloud_ready",True)))
+            # Session.send already performed the delayed authenticated
+            # readbacks for an uncertain local write. If routing definitely
+            # did not send, or the cloud provided no receipt, refresh local
+            # state when that route exists; otherwise let the native push
+            # events settle. Never turn a refresh into a blind command retry.
+            if receipt.delivery in (Delivery.UNKNOWN,Delivery.NOT_SENT) and not receipt.readback_attempted:
+                await asyncio.sleep(COMMAND_SETTLE_DELAY)
+                if not self.stopped and sess:
+                    await sess.poll()
+            if receipt.delivery in (Delivery.UNKNOWN,Delivery.NOT_SENT):
+                self.notify(device.id,None)
+            return receipt
 
     async def close(self):
         self.stopped=True

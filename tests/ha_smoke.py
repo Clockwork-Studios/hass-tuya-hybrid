@@ -156,6 +156,44 @@ async def main():
         assert hass.states.get(climates[0]).attributes["temperature"]==25
         assert hass.states.get(climates[0]).attributes["current_temperature"]==26
         print("Native plug relay and AC setpoint/current temperature verified locally",flush=True)
+        # Actual HA service entry point: missing ACK, delayed device update,
+        # dropped write, and definite pre-send failure. State must stay real,
+        # no popup exception or duplicate write, no uncertain cloud replay.
+        initial_calls=len(plug.calls)
+        read_count=0
+        pending={}
+        async def slow_write(values):
+            plug.calls.append(values.copy());pending.update(values)
+            raise TimeoutError("synthetic lost ACK")
+        async def slow_read():
+            nonlocal read_count
+            read_count+=1
+            if read_count==2:plug.values.update(pending)
+            return plug.values.copy()
+        with patch.object(local_runtime,"COMMAND_SETTLE_DELAY",.05),patch.object(plug,"set_dps",slow_write),patch.object(plug,"status_fresh",slow_read):
+            await hass.services.async_call("switch","turn_off",{"entity_id":switches[0]},blocking=True)
+            await hass.async_block_till_done()
+        assert read_count==2 and len(plug.calls)==initial_calls+1 and not manager.cloud_calls
+        assert hass.states.get(switches[0]).state=="off"
+        async def dropped_write(values):
+            plug.calls.append(values.copy())
+            raise TimeoutError("synthetic dropped write")
+        with patch.object(local_runtime,"COMMAND_SETTLE_DELAY",.05),patch.object(plug,"set_dps",dropped_write):
+            await hass.services.async_call("switch","turn_on",{"entity_id":switches[0]},blocking=True)
+            await hass.async_block_till_done()
+        assert len(plug.calls)==initial_calls+2 and not manager.cloud_calls
+        assert hass.states.get(switches[0]).state=="off"
+        # Ordinary ACK with a delayed status also gets a second observation.
+        read_count=0;pending.clear()
+        async def accepted_slowly(values):
+            plug.calls.append(values.copy());pending.update(values);return True
+        with patch.object(local_runtime,"COMMAND_SETTLE_DELAY",.05),patch.object(plug,"set_dps",accepted_slowly),patch.object(plug,"status_fresh",slow_read):
+            await hass.services.async_call("switch","turn_on",{"entity_id":switches[0]},blocking=True)
+            await hass.async_block_till_done()
+        assert read_count==2 and len(plug.calls)==initial_calls+3 and not manager.cloud_calls
+        assert hass.states.get(switches[0]).state=="on"
+        print("Missing ACK, late state, and dropped write: bounded fresh reads, no error popup or replay; truthful HA state",flush=True)
+
         # Remote / local target absence: cloud-only fallback before sending a local batch.
         runtime=entry.runtime_data.manager.runtime
         runtime.targets.clear()

@@ -141,12 +141,12 @@ class TuyaEntity(Entity):
         if hasattr(self.device_manager,"runtime"):
             from .hybrid_transport import Delivery
             receipt=await self.device_manager.runtime.send(self.device,commands)
-            if receipt.delivery in (Delivery.REJECTED,Delivery.NOT_SENT):
+            if receipt.delivery==Delivery.REJECTED:
                 raise HomeAssistantError(receipt.detail or "No permitted transport")
-            if receipt.delivery==Delivery.UNKNOWN and receipt.transport=="local":
-                raise HomeAssistantError("Local command delivery uncertain; no cloud retry was attempted")
-            # Native cloud SDK may not supply a receipt. Await real status events;
-            # no optimistic state, duplicate action or claim of confirmation.
+            # Missing acknowledgement or a transient route failure is not a
+            # user-facing service error. Runtime settles and refreshes real
+            # state; never assume success or change the control optimistically.
+            # Definite invalid/rejected commands above still return an error.
             return
         try:
             await self.hass.async_add_executor_job(self.device_manager.send_commands,self.device.id,commands)

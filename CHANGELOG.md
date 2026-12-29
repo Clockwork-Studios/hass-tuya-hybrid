@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 (development)
+
+- Missing local command acknowledgements and transient routing failures no longer raise an error popup. Wait briefly and refresh actual device state, with a bounded second readback if needed.
+- No duplicate writes or cloud replay of uncertain local commands; confirmed invalid/rejected commands still report errors.
+- Keep normal controls tied to real observations, including when state does not change.
+
 ## 0.1.4 (development, isolated testing)
 
 - Offline restart support for standalone and linked native accounts using an opt-out, private, account-bound catalogue of authenticated local devices and their LAN keys. No cloud credentials, raw state or camera passwords are cached.
