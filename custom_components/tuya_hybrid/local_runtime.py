@@ -180,7 +180,7 @@ class HybridRuntime:
     def __init__(self,hass,entry,manager):
         self.hass=hass;self.entry=entry;self.manager=manager
         self.targets={};self.sessions={};self.states={};self.locks={}
-        self.discovery=None;self.poller=None;self.stopped=False
+        self.discovery=None;self.poller=None;self.stopped=False;self.last_discovery=0
         for device in manager.device_map.values():
             self.ingest_cloud(device,dict(getattr(device,"status",{})),notify=False)
         for did,cfg in entry.options.get(CONF_DEVICE_OPTIONS,{}).items():
@@ -282,6 +282,16 @@ class HybridRuntime:
 
     async def poll_loop(self):
         while not self.stopped:
+            # Advertise on each enabled private LAN only; no key guessing or
+            # TCP scans. 7000 broadcasts supplement passive 6666/6667.
+            if self.discovery and time.monotonic()-self.last_discovery>60:
+                self.last_discovery=time.monotonic()
+                from homeassistant.components import network
+                try:
+                    adapters=await network.async_get_adapters(self.hass)
+                    await self.discovery.request_info(adapters)
+                except (OSError,RuntimeError):
+                    _LOGGER.debug("Tuya active LAN discovery failed")
             # Sequential bounded polls; no broad subnet scanning.
             for did in tuple(self.targets):
                 if self.stopped:break

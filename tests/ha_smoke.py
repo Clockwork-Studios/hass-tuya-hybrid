@@ -55,6 +55,12 @@ class FakeProtocol:
     async def close(self):self.is_connected=False
 
 async def main():
+    from custom_components.tuya_hybrid.wire.discovery import discovery_endpoints, discovery_packet, decrypt_udp
+    packet=discovery_packet("192.168.12.2")
+    assert json.loads(decrypt_udp(packet))=={"from":"app","ip":"192.168.12.2"}
+    adapters=[{"name":"end0","enabled":True,"ipv4":[{"address":"192.168.12.2","network_prefix":22}]},{"name":"tailscale0","enabled":True,"ipv4":[{"address":"100.64.1.2","network_prefix":32}]}]
+    assert discovery_endpoints(adapters)==[("192.168.12.2","192.168.15.255")]
+    print("Active discovery packet and local broadcast boundaries verified",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
     manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"})
     def initialize(listener):

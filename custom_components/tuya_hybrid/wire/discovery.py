@@ -10,6 +10,7 @@ import os
 import asyncio
 import json
 import logging
+from ipaddress import ip_interface
 from hashlib import md5
 from socket import inet_aton
 
@@ -17,6 +18,7 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from .pytuya import parser
+from .pytuya.const import TuyaMessage, Affix
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,6 +64,7 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
         """Initialize a new BaseDiscovery."""
         self.devices = {}
         self._listeners = []
+        self._senders = {}
         self._callback = callback
 
     async def start(self):
@@ -74,12 +77,14 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
         encrypted_listener = loop.create_datagram_endpoint(
             lambda: self, local_addr=("0.0.0.0", 6667), **op_reuse_port
         )
-        # tuyaApp_encrypted_listener = loop.create_datagram_endpoint(
-        #     lambda: self, local_addr=("0.0.0.0", 7000), **op_reuse_port
-        # )
-        results = await asyncio.gather(listener, encrypted_listener, return_exceptions=True)
+        # 7000 is used by encrypted v3.5 discovery. If another local
+        # integration owns this port, keep the two existing listeners.
+        app_listener = loop.create_datagram_endpoint(
+            lambda: self, local_addr=("0.0.0.0", 7000), **op_reuse_port
+        )
+        results = await asyncio.gather(listener, encrypted_listener, app_listener, return_exceptions=True)
         self._listeners = [result for result in results if not isinstance(result, BaseException)]
-        errors = [result for result in results if isinstance(result, BaseException)]
+        errors = [result for result in results[:2] if isinstance(result, BaseException)]
         if errors:
             self.close()
             raise errors[0]
@@ -90,6 +95,27 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
         self._callback = None
         for transport, _ in self._listeners:
             transport.close()
+        for transport in self._senders.values():transport.close()
+        self._senders.clear()
+
+    async def request_info(self,adapters):
+        """Send discovery requests and keep sockets to receive unicast replies."""
+        loop=asyncio.get_running_loop()
+        endpoints=discovery_endpoints(adapters)
+        for key in set(self._senders)-set(endpoints):
+            self._senders.pop(key).close()
+        count=0
+        for address,broadcast in endpoints:
+            try:
+                key=(address,broadcast)
+                if key not in self._senders:
+                    transport,_=await loop.create_datagram_endpoint(lambda:self,local_addr=(address,0),allow_broadcast=True)
+                    self._senders[key]=transport
+                self._senders[key].sendto(discovery_packet(address),(broadcast,7000))
+                count+=1
+            except (OSError,ValueError,TypeError):
+                _LOGGER.debug("Tuya active discovery unavailable on an interface")
+        return count
 
     def datagram_received(self, data, addr):
         """Handle received broadcast message."""
@@ -99,12 +125,14 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
             except Exception as ex:  # pylint: disable=broad-except
                 data = data.decode()
             decoded = json.loads(data)
+            if not isinstance(decoded,dict) or not decoded.get("gwId"):return
+            # Prefer the actual sender address, never a packet-provided
+            # arbitrary target (the authenticated session verifies the ID/key).
+            decoded["ip"]=addr[0]
             self.device_found(decoded)
         except (json.JSONDecodeError, Exception) as ex:
             # _LOGGER.debug("Bordcast from app from ip: %s", addr[0])
-            _LOGGER.debug(
-                "Failed to decode broadcast from %r: %r [%s]", addr[0], data, ex
-            )
+            _LOGGER.debug("Ignored malformed Tuya discovery message")
 
     def device_found(self, device):
         """Discover a new device."""
@@ -124,6 +152,25 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
             _LOGGER.debug("Discovered a Tuya device")
         if self._callback:
             self._callback(device)
+
+
+def discovery_endpoints(adapters):
+    """Only enabled private, directly-connected IPv4 broadcasts."""
+    endpoints=set()
+    for adapter in adapters:
+        if not adapter.get("enabled"):continue
+        if adapter.get("name","").startswith(("docker","br-","veth","tailscale","hassio")):continue
+        for ip in adapter.get("ipv4",()):
+            try:i=ip_interface(f"{ip['address']}/{ip['network_prefix']}")
+            except (KeyError,ValueError,TypeError):continue
+            if i.version!=4 or not i.ip.is_private or i.ip.is_link_local or i.ip.is_loopback or i.network.prefixlen>=31:continue
+            endpoints.add((str(i.ip),str(i.network.broadcast_address)))
+    return sorted(endpoints)
+
+def discovery_packet(address):
+    """Read-only REQ_DEVINFO; three public protocol fields, no account key."""
+    payload=json.dumps({"from":"app","ip":address}).encode()
+    return parser.pack_message(TuyaMessage(0,0x25,None,payload,0,True,Affix.prefix_6699.value,True),hmac_key=UDP_KEY)
 
 
 async def discover():

@@ -1,14 +1,14 @@
 {
   "config": {
     "error": {
-      "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
+      "invalid_auth": "Invalid authentication",
       "login_error": "Login error ({code}): {msg}",
       "native_unavailable": "The selected native Tuya account is not loaded."
     },
     "step": {
       "reauth_confirm": {
         "description": "Your Smart Life or Tuya Smart account needs to be reauthenticated.\n\nSelect **Submit** to get a QR code to scan with the app.",
-        "title": "[%key:common::config_flow::title::reauth%]"
+        "title": "Authentication expired for {name}"
       },
       "reauth_user_code": {
         "data": {
@@ -275,10 +275,10 @@
     },
     "cover": {
       "blind": {
-        "name": "[%key:component::cover::entity_component::blind::name%]"
+        "name": "Blind"
       },
       "curtain": {
-        "name": "[%key:component::cover::entity_component::curtain::name%]"
+        "name": "Curtain"
       },
       "indexed_curtain": {
         "name": "Curtain {index}"
@@ -315,7 +315,7 @@
         "name": "Light {index}"
       },
       "light": {
-        "name": "[%key:component::light::title%]"
+        "name": "Light"
       },
       "night_light": {
         "name": "Night light"
@@ -422,7 +422,7 @@
         "name": "Siren duration"
       },
       "speed": {
-        "name": "[%key:component::sensor::entity_component::speed::name%]"
+        "name": "Speed"
       },
       "target_dis_closest": {
         "name": "Closest target distance"
@@ -431,7 +431,7 @@
         "name": "Temperature correction"
       },
       "temperature": {
-        "name": "[%key:component::sensor::entity_component::temperature::name%]"
+        "name": "Temperature"
       },
       "temperature_after_boiling": {
         "name": "Temperature after boiling"
@@ -462,7 +462,7 @@
       "basic_anti_flicker": {
         "name": "Anti-flicker",
         "state": {
-          "0": "[%key:common::state::disabled%]",
+          "0": "Disabled",
           "1": "50 Hz",
           "2": "60 Hz"
         }
@@ -471,15 +471,15 @@
         "name": "Night vision",
         "state": {
           "0": "Automatic",
-          "1": "[%key:common::state::off%]",
-          "2": "[%key:common::state::on%]"
+          "1": "Off",
+          "2": "On"
         }
       },
       "blanket_level": {
         "name": "Level",
         "state": {
-          "level_1": "[%key:common::state::low%]",
-          "level_10": "[%key:common::state::high%]",
+          "level_1": "Low",
+          "level_10": "High",
           "level_2": "Level 2",
           "level_3": "Level 3",
           "level_4": "Level 4",
@@ -601,7 +601,7 @@
       "humidifier_spray_mode": {
         "name": "Spray mode",
         "state": {
-          "auto": "[%key:common::state::auto%]",
+          "auto": "Auto",
           "health": "Health",
           "humidity": "Humidity",
           "sleep": "Sleep",
@@ -611,24 +611,24 @@
       "indexed_blanket_level": {
         "name": "Level {index}",
         "state": {
-          "level_1": "[%key:common::state::low%]",
-          "level_10": "[%key:common::state::high%]",
-          "level_2": "[%key:component::tuya::entity::select::blanket_level::state::level_2%]",
-          "level_3": "[%key:component::tuya::entity::select::blanket_level::state::level_3%]",
-          "level_4": "[%key:component::tuya::entity::select::blanket_level::state::level_4%]",
-          "level_5": "[%key:component::tuya::entity::select::blanket_level::state::level_5%]",
-          "level_6": "[%key:component::tuya::entity::select::blanket_level::state::level_6%]",
-          "level_7": "[%key:component::tuya::entity::select::blanket_level::state::level_7%]",
-          "level_8": "[%key:component::tuya::entity::select::blanket_level::state::level_8%]",
-          "level_9": "[%key:component::tuya::entity::select::blanket_level::state::level_9%]"
+          "level_1": "Low",
+          "level_10": "High",
+          "level_2": "Level 2",
+          "level_3": "Level 3",
+          "level_4": "Level 4",
+          "level_5": "Level 5",
+          "level_6": "Level 6",
+          "level_7": "Level 7",
+          "level_8": "Level 8",
+          "level_9": "Level 9"
         }
       },
       "indexed_led_type": {
         "name": "Light {index} source type",
         "state": {
-          "halogen": "[%key:component::tuya::entity::select::led_type::state::halogen%]",
-          "incandescent": "[%key:component::tuya::entity::select::led_type::state::incandescent%]",
-          "led": "[%key:component::tuya::entity::select::led_type::state::led%]"
+          "halogen": "Halogen",
+          "incandescent": "Incandescent",
+          "led": "LED"
         }
       },
       "inverter_work_mode": {
@@ -666,8 +666,8 @@
       "light_mode": {
         "name": "Indicator light mode",
         "state": {
-          "none": "[%key:common::state::off%]",
-          "on": "[%key:common::state::on%]",
+          "none": "Off",
+          "on": "On",
           "pos": "Indicate inverted switch state",
           "relay": "Indicate switch on/off state"
         }
@@ -681,9 +681,9 @@
       "motion_sensitivity": {
         "name": "Motion detection sensitivity",
         "state": {
-          "0": "[%key:common::state::low%]",
-          "1": "[%key:common::state::medium%]",
-          "2": "[%key:common::state::high%]"
+          "0": "Low",
+          "1": "Medium",
+          "2": "High"
         }
       },
       "odor_elimination_mode": {
@@ -697,11 +697,11 @@
         "name": "Power-on behavior",
         "state": {
           "last": "Previous state",
-          "memory": "[%key:component::tuya::entity::select::power_on_behavior::state::last%]",
-          "off": "[%key:common::state::off%]",
-          "on": "[%key:common::state::on%]",
-          "power_off": "[%key:common::state::off%]",
-          "power_on": "[%key:common::state::on%]"
+          "memory": "Previous state",
+          "off": "Off",
+          "on": "On",
+          "power_off": "Off",
+          "power_on": "On"
         }
       },
       "pump_mode": {
@@ -730,7 +730,7 @@
           "alarm_light": "Light",
           "alarm_sound": "Sound",
           "alarm_sound_light": "Sound & light",
-          "normal": "[%key:common::state::normal%]"
+          "normal": "Normal"
         }
       },
       "target_humidity": {
@@ -742,9 +742,9 @@
       "vacuum_cistern": {
         "name": "Water tank adjustment",
         "state": {
-          "closed": "[%key:common::state::closed%]",
-          "high": "[%key:common::state::high%]",
-          "low": "[%key:common::state::low%]",
+          "closed": "Closed",
+          "high": "High",
+          "low": "Low",
           "middle": "Middle"
         }
       },
@@ -775,7 +775,7 @@
           "single": "Single",
           "smart": "Smart",
           "spiral": "Spiral",
-          "standby": "[%key:common::state::standby%]",
+          "standby": "Standby",
           "wall_follow": "Follow wall",
           "zone": "Zone"
         }
@@ -789,7 +789,7 @@
         }
       },
       "volume": {
-        "name": "[%key:component::tuya::entity::number::volume::name%]"
+        "name": "Volume"
       },
       "weather_delay": {
         "name": "Weather delay",
@@ -830,7 +830,7 @@
         }
       },
       "battery": {
-        "name": "[%key:component::sensor::entity_component::battery::name%]"
+        "name": "Battery"
       },
       "battery_power": {
         "name": "Battery power"
@@ -842,19 +842,19 @@
         "name": "Battery state"
       },
       "carbon_dioxide": {
-        "name": "[%key:component::sensor::entity_component::carbon_dioxide::name%]"
+        "name": "Carbon dioxide"
       },
       "carbon_monoxide": {
-        "name": "[%key:component::sensor::entity_component::carbon_monoxide::name%]"
+        "name": "Carbon monoxide"
       },
       "cat_litter_box_status": {
-        "name": "[%key:component::tuya::entity::sensor::status::name%]",
+        "name": "Status",
         "state": {
           "clean": "Cleaning",
           "empty": "Emptying",
           "level": "Leveling",
           "sleep": "Sleeping",
-          "standby": "[%key:common::state::standby%]",
+          "standby": "Standby",
           "uv": "Sanitizing"
         }
       },
@@ -864,13 +864,13 @@
       "charger_status": {
         "name": "Status",
         "state": {
-          "charger_charging": "[%key:common::state::charging%]",
+          "charger_charging": "Charging",
           "charger_end": "Finished",
-          "charger_fault": "[%key:common::state::fault%]",
-          "charger_free": "[%key:common::state::idle%]",
+          "charger_fault": "Fault",
+          "charger_free": "Idle",
           "charger_free_fault": "Fault while idle",
           "charger_insert": "Plugged in",
-          "charger_pause": "[%key:common::state::paused%]",
+          "charger_pause": "Paused",
           "charger_wait": "Waiting"
         }
       },
@@ -893,7 +893,7 @@
         "name": "Countdown end"
       },
       "current": {
-        "name": "[%key:component::sensor::entity_component::current::name%]"
+        "name": "Current"
       },
       "current_temperature": {
         "name": "Current temperature"
@@ -940,7 +940,7 @@
         }
       },
       "formaldehyde": {
-        "name": "[%key:component::tuya::entity::binary_sensor::formaldehyde::name%]"
+        "name": "Formaldehyde"
       },
       "gas": {
         "name": "Gas"
@@ -952,13 +952,13 @@
         "name": "Heat index"
       },
       "humidity": {
-        "name": "[%key:component::sensor::entity_component::humidity::name%]"
+        "name": "Humidity"
       },
       "humidity_outdoor": {
         "name": "Outdoor humidity"
       },
       "illuminance": {
-        "name": "[%key:component::sensor::entity_component::illuminance::name%]"
+        "name": "Illuminance"
       },
       "indexed_humidity_outdoor": {
         "name": "Outdoor humidity channel {index}"
@@ -975,9 +975,9 @@
       "irrigation_status": {
         "name": "Status",
         "state": {
-          "auto": "[%key:common::state::auto%]",
-          "idle": "[%key:common::state::idle%]",
-          "manual": "[%key:common::state::manual%]"
+          "auto": "Auto",
+          "idle": "Idle",
+          "manual": "Manual"
         }
       },
       "last_amount": {
@@ -1016,9 +1016,9 @@
       "liquid_state": {
         "name": "Liquid state",
         "state": {
-          "lower_alarm": "[%key:common::state::low%]",
-          "normal": "[%key:common::state::normal%]",
-          "upper_alarm": "[%key:common::state::high%]"
+          "lower_alarm": "Low",
+          "normal": "Normal",
+          "upper_alarm": "High"
         }
       },
       "luminosity": {
@@ -1027,22 +1027,22 @@
       "meter_status": {
         "name": "Status",
         "state": {
-          "close": "[%key:common::state::closed%]",
-          "idle": "[%key:common::state::idle%]",
+          "close": "Closed",
+          "idle": "Idle",
           "monitor": "Monitoring",
           "warning": "Warning",
           "working": "Working"
         }
       },
       "methane": {
-        "name": "[%key:component::tuya::entity::binary_sensor::methane::name%]"
+        "name": "Methane"
       },
       "odor_elimination_status": {
         "name": "Status",
         "state": {
           "charge_done": "Charge done",
-          "charging": "[%key:common::state::charging%]",
-          "standby": "[%key:common::state::standby%]",
+          "charging": "Charging",
+          "standby": "Standby",
           "work": "Working"
         }
       },
@@ -1110,19 +1110,19 @@
         "name": "Phase C voltage"
       },
       "pm1": {
-        "name": "[%key:component::sensor::entity_component::pm1::name%]"
+        "name": "PM1"
       },
       "pm10": {
-        "name": "[%key:component::sensor::entity_component::pm10::name%]"
+        "name": "PM10"
       },
       "pm25": {
-        "name": "[%key:component::sensor::entity_component::pm25::name%]"
+        "name": "PM2.5"
       },
       "power": {
-        "name": "[%key:component::sensor::entity_component::power::name%]"
+        "name": "Power"
       },
       "precipitation_intensity": {
-        "name": "[%key:component::sensor::entity_component::precipitation_intensity::name%]"
+        "name": "Precipitation intensity"
       },
       "precipitation_today": {
         "name": "Total precipitation today"
@@ -1137,7 +1137,7 @@
         "name": "PV channel {index} power"
       },
       "reactive_power": {
-        "name": "[%key:component::sensor::entity_component::reactive_power::name%]"
+        "name": "Reactive power"
       },
       "remaining_time": {
         "name": "Remaining time"
@@ -1164,7 +1164,7 @@
           "reserve_1": "Reserve 1",
           "reserve_2": "Reserve 2",
           "reserve_3": "Reserve 3",
-          "standby": "[%key:common::state::standby%]",
+          "standby": "Standby",
           "warm": "Heat preservation"
         }
       },
@@ -1175,7 +1175,7 @@
         "name": "Supply frequency"
       },
       "temperature": {
-        "name": "[%key:component::sensor::entity_component::temperature::name%]"
+        "name": "Temperature"
       },
       "temperature_external": {
         "name": "Probe temperature"
@@ -1223,10 +1223,10 @@
         "name": "UV runtime"
       },
       "voc": {
-        "name": "[%key:component::sensor::entity_component::volatile_organic_compounds::name%]"
+        "name": "Volatile organic compounds"
       },
       "voltage": {
-        "name": "[%key:component::sensor::entity_component::voltage::name%]"
+        "name": "Voltage"
       },
       "water_level": {
         "name": "Water level"
@@ -1234,9 +1234,9 @@
       "water_level_state": {
         "name": "Water level",
         "state": {
-          "level_1": "[%key:common::state::low%]",
-          "level_2": "[%key:common::state::medium%]",
-          "level_3": "[%key:common::state::full%]"
+          "level_1": "Low",
+          "level_2": "Medium",
+          "level_3": "Full"
         }
       },
       "water_once": {
@@ -1252,12 +1252,12 @@
         "name": "Wind chill index"
       },
       "wind_direction": {
-        "name": "[%key:component::sensor::entity_component::wind_direction::name%]"
+        "name": "Wind direction"
       }
     },
     "siren": {
       "siren": {
-        "name": "[%key:component::siren::title%]"
+        "name": "Siren"
       }
     },
     "switch": {
@@ -1498,13 +1498,13 @@
   "selector": {
     "days_of_week": {
       "options": {
-        "friday": "[%key:common::time::friday%]",
-        "monday": "[%key:common::time::monday%]",
-        "saturday": "[%key:common::time::saturday%]",
-        "sunday": "[%key:common::time::sunday%]",
-        "thursday": "[%key:common::time::thursday%]",
-        "tuesday": "[%key:common::time::tuesday%]",
-        "wednesday": "[%key:common::time::wednesday%]"
+        "friday": "Friday",
+        "monday": "Monday",
+        "saturday": "Saturday",
+        "sunday": "Sunday",
+        "thursday": "Thursday",
+        "tuesday": "Tuesday",
+        "wednesday": "Wednesday"
       }
     },
     "set_feeder_meal_plan": {
@@ -1534,7 +1534,7 @@
       "fields": {
         "device_id": {
           "description": "The Tuya feeder.",
-          "name": "[%key:common::config_flow::data::device%]"
+          "name": "Device"
         }
       },
       "name": "Get feeder meal plan data"
@@ -1543,8 +1543,8 @@
       "description": "Sets a meal plan on a Tuya feeder.",
       "fields": {
         "device_id": {
-          "description": "[%key:component::tuya::services::get_feeder_meal_plan::fields::device_id::description%]",
-          "name": "[%key:common::config_flow::data::device%]"
+          "description": "The Tuya feeder.",
+          "name": "Device"
         },
         "meal_plan": {
           "description": "The meal plan data to set.",
