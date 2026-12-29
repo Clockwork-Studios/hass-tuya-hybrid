@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10 (development)
+
+- Retain previously verified or explicitly reserved LAN device registry identities across outages, including if absent from the current account catalogue.
+- Explicit HA deletion of an unavailable physical device forgets its stored target and suppresses re-discovery; saving device options explicitly restores discovery. Preserve active devices.
+
 ## 0.1.9 (development)
 
 - Explicit per-device offline LAN reservation for known local-capable devices during migration. Local-only and unavailable until actual authenticated discovery; never includes cloud-only devices or invents state.

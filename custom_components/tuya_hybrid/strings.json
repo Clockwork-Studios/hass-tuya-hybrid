@@ -1586,7 +1586,7 @@
       },
       "local_endpoint": {
         "title": "Local device endpoint",
-        "description": "Use a known camera RTSP source only if desired. Credentials are stored in the HA config entry and never included in diagnostics. Empty IP uses passive discovery. Reserve local devices only when you know they belong to this Home Assistant network. The device is unavailable until a verified LAN connection exists, and no cloud fallback is allowed.",
+        "description": "Use a known camera RTSP source only if desired. Credentials are stored in the HA config entry and never included in diagnostics. Empty IP uses passive discovery. Reserve local devices only when you know they belong to this Home Assistant network. The device is unavailable until a verified LAN connection exists, and no cloud fallback is allowed. Saving the options of a manually forgotten device allows it to be discovered again.",
         "data": {
           "host": "Known private IPv4 address",
           "protocol": "Tuya protocol",
@@ -1696,7 +1696,8 @@
       "onvif_rotate_unknown": "The camera did not confirm the password change.",
       "ownership_confirm": "Confirm the account ownership change.",
       "ownership_failed": "The ownership change could not be verified. Check the current integration states before trying again.",
-      "reserve_local_unavailable": "This device does not advertise verified local transport metadata and key. Cloud-only devices cannot be reserved."
+      "reserve_local_unavailable": "This device does not advertise verified local transport metadata and key. Cloud-only devices cannot be reserved.",
+      "restore_local_failed": "Could not restore the deleted local device. No changes applied."
     }
   }
 }

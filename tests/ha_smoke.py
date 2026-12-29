@@ -595,6 +595,30 @@ async def main():
             assert "fixture-reserve" in rt.verified_targets and hass.states.get(entity.entity_id).state=="off"
             assert not reserved_proto.calls
             print("Explicit offline LAN reservation rejects cloud-only; truthful unavailable state and actual discovery preserve entity identity",flush=True)
+            # Even a previously verified device missing from the current
+            # cloud list must keep its registry identity until explicit deletion.
+            from custom_components.tuya_hybrid import cleanup_device_registry,async_remove_config_entry_device
+            remembered=rt.manager.device_map.pop("fixture-reserve")
+            await cleanup_device_registry(hass,borrowed.runtime_data.manager,borrowed)
+            assert dreg.async_get(entity.device_id) is not None and registry.async_get(entity.entity_id) is not None
+            rt.manager.device_map["fixture-reserve"]=remembered
+            await sess.close();await hass.async_block_till_done()
+            assert not rt.available(remembered)
+            assert await async_remove_config_entry_device(hass,borrowed,dreg.async_get(entity.device_id))
+            assert "fixture-reserve" in rt.ignored_devices and "fixture-reserve" not in rt.verified_targets
+            dreg.async_remove_device(entity.device_id)
+            rt.discovered({"gwId":"fixture-reserve","ip":"192.168.0.127","version":"3.3"})
+            assert "fixture-reserve" not in rt.targets and "fixture-reserve" not in borrowed.runtime_data.manager.device_map
+            # Persisted ignore prevents re-registration after a reload.
+            assert await hass.config_entries.async_reload(borrowed.entry_id)
+            await asyncio.sleep(.3);await hass.async_block_till_done()
+            rt=borrowed.runtime_data.manager.runtime
+            assert "fixture-reserve" in rt.ignored_devices and "fixture-reserve" not in borrowed.runtime_data.manager.device_map
+            assert await rt.unignore("fixture-reserve")
+            rt.discovered({"gwId":"fixture-reserve","ip":"192.168.0.127","version":"3.3"})
+            sess=await rt.session(rt.manager.device_map["fixture-reserve"]);await sess.poll()
+            assert "fixture-reserve" in rt.verified_targets and not reserved_proto.calls
+            print("Verified registry identity retained when unavailable; manual forget persists across reload and explicit restore enables discovery",flush=True)
             # Opt-out must erase old private cached keys, including any delayed save.
             f=await hass.config_entries.options.async_init(borrowed.entry_id)
             f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"general"})

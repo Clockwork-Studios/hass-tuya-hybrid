@@ -514,7 +514,10 @@ class HybridOptionsFlow(OptionsFlow):
                 device=runtime.manager.device_map.get(self.device_id)
                 if reserve and (not device or not runtime.local_capable(device)):
                     errors["base"]="reserve_local_unavailable"
+                elif not await runtime.unignore(self.device_id):
+                    errors["base"]="restore_local_failed"
                 else:
+                    if host:runtime.targets[self.device_id]=Target(host,protocol)
                     device_options[self.device_id]={**existing,CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,CONF_RESERVE_LOCAL:reserve,"local_stream":stream,"local_camera_entity":camera}
                     return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
         defaults=dict(user_input or existing)

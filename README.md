@@ -73,3 +73,15 @@ devices or manufacture state. Other account devices remain excluded. No
 unverified device keys are added to the offline catalogue. Reserved identities
 are kept in the registry across account-unavailable restarts, and normal
 authenticated discovery updates the existing entity when the device returns.
+
+### Retain locally discovered device identities (0.1.10)
+A verified device remains registered when it stops responding, including when
+it temporarily disappears from the account catalogue. LAN discovery keeps
+running and restores the same identity when it returns. Delete an unavailable
+physical device explicitly in Home Assistant to forget it locally; this
+removes its cached target, local key and separately held camera credential
+(if any) without deleting it from the Tuya account. An account-bound ignore
+list prevents accidental re-addition. Selecting that device and saving its
+local endpoint options explicitly permits discovery again. Connected devices
+are not deleted by this operation, and no offsite/cloud-only devices are
+automatically imported.

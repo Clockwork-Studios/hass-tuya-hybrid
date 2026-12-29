@@ -318,6 +318,8 @@ class HybridRuntime:
         self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True)
         self.offline_store=offline_store or Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True)
         self.offline_saved=set()
+        self.ignored_store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.ignored_devices",private=True,atomic_writes=True)
+        self.ignored_devices=set()
         self.onvif_store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.onvif_credentials",private=True,atomic_writes=True)
         self.onvif_credentials={}
         self.onvif_streams={}
@@ -332,15 +334,21 @@ class HybridRuntime:
             except (KeyError,ValueError,TypeError):continue
 
     async def load_verified_targets(self):
+        ignored=await self.ignored_store.async_load() or {}
+        if ignored.get("account_binding")==self.cache_binding:
+            self.ignored_devices={x for x in ignored.get("devices",[]) if isinstance(x,str)}
+        for did in self.ignored_devices:self.targets.pop(did,None)
         saved=await self.store.async_load() or {}
         for did,item in saved.items():
-            if did not in self.manager.device_map:continue
+            if did in self.ignored_devices:continue
             try:target=Target(item["host"],item["protocol"])
             except (KeyError,ValueError,TypeError):continue
             manual=self.targets.get(did)
             if manual and manual!=target:continue
+            # Retain verified identities even if the cloud account no longer
+            # lists them; do not attempt a LAN connection without device data.
             self.verified_targets[did]=target
-            self.targets.setdefault(did,target)
+            if did in self.manager.device_map:self.targets.setdefault(did,target)
 
     async def load_internal_onvif(self):
         saved=await self.onvif_store.async_load() or {}
@@ -399,8 +407,36 @@ class HybridRuntime:
             self.onvif_streams[did]=(source,time.monotonic())
             return source
 
+    async def forget_local(self,did):
+        """Forget only on explicit HA registry deletion; prevent auto-readd."""
+        candidate=self.ignored_devices|{did}
+        try:await self.ignored_store.async_save({"account_binding":self.cache_binding,"devices":sorted(candidate)})
+        except Exception:return False
+        self.ignored_devices=candidate
+        self.verified_targets.pop(did,None);self.targets.pop(did,None)
+        self.announced.discard(did);self.offline_saved.discard(did)
+        session=self.sessions.pop(did,None)
+        if session:await session.close()
+        await self.store.async_save({k:{"host":v.host,"protocol":v.protocol} for k,v in self.verified_targets.items()})
+        if self.entry.options.get(CONF_OFFLINE_STARTUP,True):
+            await self.offline_store.async_save(self.cache_payload())
+        if did in self.onvif_credentials:
+            self.onvif_credentials.pop(did,None);self.onvif_streams.pop(did,None)
+            await self.onvif_store.async_save({"account_binding":self.cache_binding or f"entry:{self.entry.entry_id}","cameras":{k:v.as_private_dict() for k,v in self.onvif_credentials.items()}})
+        return True
+
+    async def unignore(self,did):
+        """Explicitly saving per-device options permits discovery again."""
+        if did not in self.ignored_devices:return True
+        candidate=self.ignored_devices-{did}
+        try:await self.ignored_store.async_save({"account_binding":self.cache_binding,"devices":sorted(candidate)})
+        except Exception:return False
+        self.ignored_devices=candidate
+        return True
+
     def mark_verified(self,device):
         did=device.id
+        if did in self.ignored_devices:return
         target=self.targets.get(did)
         if not target:return
         previous=self.verified_targets.get(did)
@@ -484,12 +520,13 @@ class HybridRuntime:
     def reserved_local_ids(self):
         """Explicitly selected offline LAN identities, never cloud-only."""
         return {did for did,cfg in self.entry.options.get(CONF_DEVICE_OPTIONS,{}).items()
-                if cfg.get(CONF_RESERVE_LOCAL) is True and cfg.get(CONF_MODE)==Mode.LOCAL_ONLY}
+                if cfg.get(CONF_RESERVE_LOCAL) is True and cfg.get(CONF_MODE)==Mode.LOCAL_ONLY and did not in self.ignored_devices}
 
     def reserved_local(self,device):
         return device.id in self.reserved_local_ids() and self.local_capable(device)
 
     def visible(self,device):
+        if device.id in self.ignored_devices:return False
         if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and (self.internal_camera(device.id) or self.local_camera_entity(device.id)):
             return True
         # Cloud accounts can span multiple homes. A local-capable model is
@@ -508,7 +545,7 @@ class HybridRuntime:
         if notify:self.notify(device.id,list(values))
 
     def observe_local(self,device,values):
-        if self.stopped:return
+        if self.stopped or device.id in self.ignored_devices:return
         state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
         if "basic_private" in values and device.status.get("basic_private")!=values["basic_private"]:
             self.onvif_streams.pop(device.id,None)
@@ -538,7 +575,7 @@ class HybridRuntime:
             else:device.status.pop(code,None)
 
     def available(self,device):
-        if self.stopped:return False
+        if self.stopped or device.id in self.ignored_devices:return False
         policy=self.policy(device.id);session=self.sessions.get(device.id)
         local=bool(session and session.last_read and time.monotonic()-session.last_read<60)
         cloud=bool(getattr(device,"online",False))
@@ -549,6 +586,7 @@ class HybridRuntime:
     def discovered(self,packet):
         if self.stopped or not isinstance(packet,dict):return
         did=packet.get("gwId")
+        if did in self.ignored_devices:return
         device=self.manager.device_map.get(did)
         if not device:return
         # A camera may deliberately lack native's support_local flag. Record
@@ -571,6 +609,7 @@ class HybridRuntime:
         self.poller=self.hass.async_create_background_task(self.poll_loop(),"tuya_hybrid_poll")
 
     async def session(self,device):
+        if device.id in self.ignored_devices:return None
         target=self.targets.get(device.id)
         if not target or not self.local_capable(device) or self.policy(device.id).mode==Mode.CLOUD_ONLY:return None
         current=self.sessions.get(device.id)

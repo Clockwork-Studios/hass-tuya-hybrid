@@ -244,7 +244,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
 @callback
 def prune_stale_registry(hass,entry,manager,runtime):
     """Remove only automatically registered, no-longer-visible Hybrid records."""
-    allowed=set(manager.device_map)|runtime.reserved_local_ids()
+    allowed=set(manager.device_map)|runtime.reserved_local_ids()|set(runtime.verified_targets)
     if not allowed:return
     device_registry=dr.async_get(hass)
     registry=er.async_get(hass)
@@ -278,7 +278,7 @@ async def cleanup_device_registry(
         device_registry, entry.entry_id
     ):
         for item in device_entry.identifiers:
-            if item[0] == DOMAIN and parent_tuya_id(item[1]) not in getattr(device_manager,"raw",device_manager).device_map and parent_tuya_id(item[1]) not in device_manager.runtime.reserved_local_ids():
+            if item[0] == DOMAIN and parent_tuya_id(item[1]) not in getattr(device_manager,"raw",device_manager).device_map and parent_tuya_id(item[1]) not in (device_manager.runtime.reserved_local_ids()|set(device_manager.runtime.verified_targets)):
                 device_registry.async_remove_device(device_entry.id)
                 break
 
@@ -299,7 +299,13 @@ async def async_remove_config_entry_device(hass,entry,device_entry):
     if device_entry.config_entry_id!=entry.entry_id:return False
     ids={parent_tuya_id(did) for domain,did in device_entry.identifiers if domain==DOMAIN}
     manager=entry.runtime_data.manager
-    return bool(ids and ids.isdisjoint(manager.device_map))
+    if len(ids)!=1:return False
+    did=next(iter(ids))
+    # Removing a child channel must not forget its entire physical parent.
+    if not any(domain==DOMAIN and ident==did for domain,ident in device_entry.identifiers):return False
+    device=manager.device_map.get(did)
+    if device and manager.runtime.available(device):return False
+    return await manager.runtime.forget_local(did)
 
 async def _async_reload(hass,entry):
     await hass.config_entries.async_reload(entry.entry_id)
@@ -314,3 +320,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> Non
     await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True).async_remove()
     await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True).async_remove()
     await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.onvif_credentials",private=True,atomic_writes=True).async_remove()
+    await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.ignored_devices",private=True,atomic_writes=True).async_remove()
