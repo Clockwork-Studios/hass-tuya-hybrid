@@ -116,6 +116,11 @@ async def main():
         from custom_components.tuya_hybrid import prune_stale_registry
         dreg=dr.async_get(hass)
         stale=dreg.async_get_or_create(config_entry_id=entry.entry_id,identifiers={("tuya_hybrid","fixture-remote")},name="Previously imported remote")
+        registry.async_get_or_create("light","tuya_hybrid","fixture-remote-auto",config_entry=entry,device_id=stale.id,suggested_object_id="remote_trial")
+        # 2026.12's default automatic alias is a computed-name sentinel,
+        # not a user-defined string alias.
+        remote_entry=registry.async_get("light.remote_trial")
+        assert not any(isinstance(a,str) and a for a in remote_entry.aliases)
         runtime=entry.runtime_data.manager.runtime
         prune_stale_registry(hass,entry,entry.runtime_data.manager,runtime)
         assert dreg.async_get(stale.id) is None and runtime.prune_removed==1

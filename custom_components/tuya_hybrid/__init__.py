@@ -148,7 +148,7 @@ def prune_stale_registry(hass,entry,manager,runtime):
         # Remove Hybrid's auto-created stale entity records only. Never
         # touch another account, native Tuya, LocalTuya or ONVIF.
         owned=[entity for entity in er.async_entries_for_device(registry,device_entry.id,include_disabled_entities=True) if entity.config_entry_id==entry.entry_id]
-        if device_entry.name_by_user or device_entry.area_id or any(e.name or e.area_id or e.labels or e.aliases for e in owned):
+        if device_entry.name_by_user or device_entry.area_id or any(e.name or e.area_id or e.labels or any(isinstance(a,str) and a for a in e.aliases) for e in owned):
             # Preserve explicit user customisation rather than silently
             # deleting it on a change to visibility policy.
             runtime.prune_protected+=1
