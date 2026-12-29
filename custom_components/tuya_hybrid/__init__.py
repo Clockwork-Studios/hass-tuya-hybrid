@@ -84,6 +84,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     raw_manager = listener.manager
     runtime = HybridRuntime(hass, entry, raw_manager,offline_store)
     await runtime.load_verified_targets()
+    await runtime.load_internal_onvif()
     manager = HybridManager(raw_manager, runtime)
     listener.manager = manager
     if native_id:
@@ -282,3 +283,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> Non
     # Remove our private local-only key/target cache, not the native grant.
     await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True).async_remove()
     await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True).async_remove()
+    await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.onvif_credentials",private=True,atomic_writes=True).async_remove()

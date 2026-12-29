@@ -29,7 +29,9 @@
   ],
   "requirements": [
     "tuya-device-handlers>=2026.12.2",
-    "tuya-device-sharing-sdk>=0.2.15"
+    "tuya-device-sharing-sdk>=0.2.15",
+    "onvif-zeep-async==4.3.0",
+    "WSDiscovery==2.1.2"
   ],
-  "version": "0.1.5"
+  "version": "0.1.6"
 }

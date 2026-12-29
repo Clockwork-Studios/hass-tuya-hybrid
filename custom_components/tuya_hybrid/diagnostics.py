@@ -8,4 +8,4 @@ async def async_get_device_diagnostics(hass,entry,device):
     if d is None:return {"available":False}
     runtime=manager.runtime
     session=runtime.sessions.get(d.id)
-    return {"product_category":d.category,"local_capable":runtime.local_capable(d),"local_target_known":d.id in runtime.targets,"local_error":session.last_error if session else None,"local_connected":bool(session and session.mapping),"semantic_functions":len(d.function),"status_fields":len(d.status_range),"verified_local_bindings":len(session.mapping.bindings) if session and session.mapping else 0}
+    return {"product_category":d.category,"local_capable":runtime.local_capable(d),"internal_onvif":bool(runtime.internal_camera(d.id)),"local_target_known":d.id in runtime.targets,"local_error":session.last_error if session else None,"local_connected":bool(session and session.mapping),"semantic_functions":len(d.function),"status_fields":len(d.status_range),"verified_local_bindings":len(session.mapping.bindings) if session and session.mapping else 0}

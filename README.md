@@ -23,3 +23,18 @@ Avoid simultaneous independent local clients on devices that only accept one LAN
 Native entity descriptions and device semantics are adapted from [Home Assistant Core Tuya, 2026.12.3](https://github.com/home-assistant/core/tree/2026.12.3/homeassistant/components/tuya), Apache-2.0. The local protocol implementation is adapted from [xZetsubou/hass-localtuya](https://github.com/xZetsubou/hass-localtuya/tree/91f46771ea234ba1d39f7d1fd49f93fa8deadbe5), GPL-3.0. The combined distribution is GPL-3.0; the original licenses are retained alongside the integration.
 
 Not affiliated with or endorsed by Tuya or the Home Assistant project.
+
+### Internal ONVIF (0.1.6)
+The camera setup menu can connect directly using ONVIF credentials. If an
+existing native ONVIF profile matches the camera's exact LAN address, selecting
+it imports the credentials only after authenticating directly and obtaining a
+real image. The existing native entry is not changed. Hybrid resolves the
+current H264 profile and supplies its own RTSP stream to Home Assistant,
+including after a privacy-mode profile token change. The native ONVIF
+integration is no longer required for this direct video path.
+Credential retrieval is an explicit admin action and passwords are kept in a
+separate private account-bound store, not the config options, diagnostics or
+the Tuya offline catalogue. Uncertain control writes settle and read back
+actual state without raising a transient error or repeating the action. Explicit
+invalid/rejected commands still report errors. ONVIF password rotation remains
+explicitly confirmed and is never retried on an ambiguous result.

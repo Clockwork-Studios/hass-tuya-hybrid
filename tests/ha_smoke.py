@@ -94,6 +94,43 @@ async def main():
     assert (await task).seqno==32
     assert observed==[(CMDType.STATUS,False),(CMDType.CONTROL_NEW,True)]
     print("3.5 independent sequence control acknowledgement verified without request replay",flush=True)
+    # Exercise the real internal ONVIF discovery implementation, substituting
+    # only the external SOAP camera client. No actual network or credentials.
+    from custom_components.tuya_hybrid import internal_onvif
+    from types import SimpleNamespace as NS
+    class FakeMedia:
+        async def GetProfiles(self):
+            def profile(token,w,h,encoding):
+                return NS(token=token,VideoEncoderConfiguration=NS(Encoding=encoding,Resolution=NS(Width=w,Height=h)))
+            return [profile("small",640,480,"H264"),profile("big",1920,1080,"H264"),profile("unsupported",4000,2000,"H265")]
+        def create_type(self,name):return NS()
+        async def GetStreamUri(self,request):
+            assert request.ProfileToken=="big" and request.StreamSetup["Transport"]["Protocol"]=="RTSP"
+            return NS(Uri="rtsp://192.168.0.126:554/live/main")
+    class FakeONVIF:
+        closed=0
+        address="http://192.168.0.126:835/onvif/media"
+        def __init__(self,host,port,user,passwd,**kwargs):
+            assert host=="192.168.0.126" and port==835 and user=="admin"
+        async def update_xaddrs(self):pass
+        def get_definition(self,name):return self.address,"wsdl","binding"
+        async def create_media_service(self):return FakeMedia()
+        async def close(self):FakeONVIF.closed+=1
+    with patch.object(internal_onvif,"ONVIFCamera",FakeONVIF):
+        c=internal_onvif.CameraCredentials("192.168.0.126",835,"admin","p@ss:/word")
+        uri=await internal_onvif.discover_stream(c)
+        assert uri=="rtsp://admin:p%40ss%3A%2Fword@192.168.0.126:554/live/main"
+        assert "p@ss" not in repr(c)
+        FakeONVIF.address="http://192.168.1.222/onvif/media"
+        try:await internal_onvif.discover_stream(c)
+        except ValueError:pass
+        else:raise AssertionError("foreign ONVIF endpoint accepted")
+        FakeONVIF.address="http://192.168.0.126:835/onvif/media"
+        assert FakeONVIF.closed==2
+        try:internal_onvif.local_rtsp_url("rtsp://192.168.1.222/live",c)
+        except ValueError:pass
+        else:raise AssertionError("foreign RTSP endpoint accepted")
+    print("Internal ONVIF H264 profile selection, credential URL encoding, exact-host safeguards and client cleanup passed",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
     manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=CameraProtocol()
     def initialize(listener):
@@ -334,11 +371,24 @@ async def main():
             assert f["step_id"]=="find_onvif"
             f=await hass.config_entries.options.async_configure(f["flow_id"],{"host":"192.168.0.126"})
             assert f["step_id"]=="onvif_select"
-            f=await hass.config_entries.options.async_configure(f["flow_id"],{"local_camera_entity":local.entity_id})
+            from homeassistant.components import ffmpeg
+            from homeassistant.components.camera import async_get_stream_source
+            with patch.object(internal_onvif,"ONVIFCamera",FakeONVIF),patch.object(ffmpeg,"async_get_image",AsyncMock(return_value=b"\xff\xd8syntheticjpeg\xff\xd9")):
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"local_camera_entity":local.entity_id})
             assert f["type"]=="create_entry"
             await asyncio.sleep(0.4);await hass.async_block_till_done()
-            assert borrowed.options["device_options"]["fixture-camera"]["local_camera_entity"]==local.entity_id
+            assert not borrowed.options["device_options"]["fixture-camera"].get("local_camera_entity")
             assert "SyntheticExisting927" not in repr(dict(borrowed.options))
+            runtime=borrowed.runtime_data.manager.runtime
+            assert runtime.internal_camera("fixture-camera").password=="SyntheticExisting927"
+            # Remove the legacy camera's HA state: Hybrid must obtain a stream
+            # directly, without calling the native integration or its entity.
+            hass.states.async_remove(local.entity_id)
+            hybrid_camera=next(e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id) if e.entity_id.startswith("camera."))
+            with patch.object(internal_onvif,"ONVIFCamera",FakeONVIF):
+                direct=await async_get_stream_source(hass,hybrid_camera)
+            assert direct=="rtsp://admin:SyntheticExisting927@192.168.0.126:554/live/main"
+            assert "SyntheticExisting927" not in repr(runtime.internal_camera("fixture-camera"))
             f=await camera_menu()
             f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"view_onvif_credentials"})
             assert f["step_id"]=="view_onvif_credentials"
@@ -351,18 +401,17 @@ async def main():
             f=await hass.config_entries.options.async_configure(f["flow_id"],creds)
             assert f["step_id"]=="secure_onvif" and f["errors"]["base"]=="secure_confirm" and not camera.calls
             creds["confirm"]=True
-            with patch.object(onvif_wizard,"reconfigure_native_onvif",AsyncMock(return_value=[(local.entity_id,"Fixture local ONVIF")])) as rotate:
+            with patch.object(internal_onvif,"ONVIFCamera",FakeONVIF):
                 f=await hass.config_entries.options.async_configure(f["flow_id"],creds)
-                assert rotate.await_count==1
-                assert f["step_id"]=="onvif_select" and camera.calls==[{"239":"redacted"}]
-                f=await hass.config_entries.options.async_configure(f["flow_id"],{"local_camera_entity":local.entity_id})
-                assert f["type"]=="create_entry"
+                assert f["type"]=="create_entry" and camera.calls==[{"239":"redacted"}]
+            assert not borrowed.options["device_options"]["fixture-camera"].get("local_camera_entity")
             assert "SyntheticSecurePass928" not in repr(dict(borrowed.options))
-            print("ONVIF GUI exact-host auto-link, credential viewing, explicit consent and native reconnect verified",flush=True)
+            print("ONVIF GUI exact-host adoption, independent direct stream, credential viewing, explicit rotation and private storage verified",flush=True)
             await asyncio.sleep(0.3);await hass.async_block_till_done()
             # A borrowed native account can temporarily unload/offline while
             # Hybrid's already verified local sessions remain operational.
             runtime=borrowed.runtime_data.manager.runtime
+            assert runtime.internal_camera("fixture-camera").password=="SyntheticSecurePass928"
             owning_devices=borrowed.runtime_data.manager.device_map
             source.state.value="not_loaded"
             for fn in list(source_callbacks):fn()

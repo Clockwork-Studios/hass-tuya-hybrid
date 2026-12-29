@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.6 (development)
+
+- Hybrid owns its ONVIF media connection directly; existing camera profiles can be adopted through a read-only authenticated image test. No separate ONVIF entity is required after adoption.
+- Discover matching private LAN endpoints and current H264 profiles, handle profile token changes after privacy mode, and keep credentials in a separate private HA store, never in diagnostics or account cache.
+- GUI accepts existing or new local credentials, explicit camera password rotation, and masked credential retrieval for trusted external clients. Previous native stream links remain supported until explicitly migrated.
+
 ## 0.1.5 (development)
 
 - Missing local command acknowledgements and transient routing failures no longer raise an error popup. Wait briefly and refresh actual device state, with a bounded second readback if needed.

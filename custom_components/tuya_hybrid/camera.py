@@ -26,7 +26,7 @@ from .const import TUYA_DISCOVERY_NEW, DeviceCategory
 from .coordinator import TuyaConfigEntry
 from .entity import TuyaEntity, TuyaEntityDescription
 
-_STREAM_SOURCE_TIMEOUT = 10
+_STREAM_SOURCE_TIMEOUT = 16
 
 
 @dataclass(frozen=True)
@@ -133,7 +133,10 @@ class TuyaCameraEntity(TuyaEntity, CameraEntity):
     @override
     def available(self):
         if hasattr(self.device_manager,"runtime"):
-            source=self.device_manager.runtime.local_camera_entity(self.device.id)
+            runtime=self.device_manager.runtime
+            if runtime.internal_camera(self.device.id):
+                return self.device.status.get("basic_private") is not True
+            source=runtime.local_camera_entity(self.device.id)
             if source:
                 state=self.hass.states.get(source)
                 return bool(state and state.state not in ("unknown","unavailable"))
@@ -143,7 +146,11 @@ class TuyaCameraEntity(TuyaEntity, CameraEntity):
     async def stream_source(self) -> str | None:
         """Return the source of the stream."""
         if hasattr(self.device_manager,"runtime"):
-            source=self.device_manager.runtime.local_camera_entity(self.device.id)
+            runtime=self.device_manager.runtime
+            if runtime.internal_camera(self.device.id):
+                if self.device.status.get("basic_private") is True:return None
+                return await runtime.internal_stream(self.device.id)
+            source=runtime.local_camera_entity(self.device.id)
             if source:
                 # Use the explicitly selected existing ONVIF stream; no camera
                 # passwords copied, no cloud allocation, and no recursive links.

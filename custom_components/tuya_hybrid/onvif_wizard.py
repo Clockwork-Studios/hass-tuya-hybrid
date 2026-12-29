@@ -1,7 +1,7 @@
-"""Local ONVIF setup through Home Assistant's native integration.
+"""ONVIF discovery and legacy native-entry matching for Hybrid setup.
 
-Only explicitly matched private addresses are reused. Camera credentials live
-in the native ONVIF configuration entry, not Tuya Hybrid options or logs.
+Existing native entries are optional migration sources. Direct Hybrid credentials
+are kept in its separate private store, never in options or diagnostics.
 """
 from __future__ import annotations
 import asyncio
@@ -95,16 +95,27 @@ async def setup_native_onvif(hass,host,port,username,password):
 
 
 async def discover_port(hass,host):
-    """Match a native discovery response to a known address, not by name."""
+    """Discover the ONVIF service at the exact private device address."""
     if not valid_host(host):return 80
-    try:
-        from homeassistant.components.onvif.config_flow import async_discovery
-        candidates=await asyncio.wait_for(async_discovery(hass),12)
-        ports={c.get("port") for c in candidates if c.get("host")==host and isinstance(c.get("port"),int)}
-        if len(ports)==1:return ports.pop()
-    except (ImportError,RuntimeError,TimeoutError,OSError):
-        pass
-    return 80
+    def discover():
+        from urllib.parse import urlsplit
+        from wsdiscovery.discovery import ThreadedWSDiscovery
+        from wsdiscovery import QName, Scope
+        peer=ThreadedWSDiscovery(ttl=1,relates_to=True)
+        try:
+            peer.start()
+            services=peer.searchServices(types=[QName("http://www.onvif.org/ver10/network/wsdl","NetworkVideoTransmitter","dp0")],scopes=[Scope("onvif://www.onvif.org/Profile/Streaming")],timeout=5)
+            ports=set()
+            for service in services:
+                for value in service.getXAddrs():
+                    try:
+                        u=urlsplit(value)
+                        if u.scheme in ("http","https") and u.hostname==host:ports.add(u.port or (443 if u.scheme=="https" else 80))
+                    except ValueError:continue
+            return ports.pop() if len(ports)==1 else 80
+        finally:peer.stop()
+    try:return await asyncio.wait_for(hass.async_add_executor_job(discover),8)
+    except (ImportError,RuntimeError,TimeoutError,OSError,ValueError):return 80
 
 
 async def reconfigure_native_onvif(hass,entry,host,port,username,password):

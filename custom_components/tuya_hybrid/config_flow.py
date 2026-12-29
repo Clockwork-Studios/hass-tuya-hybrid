@@ -285,7 +285,7 @@ class HybridOptionsFlow(OptionsFlow):
     def _known_onvif_host(self):
         runtime=self.config_entry.runtime_data.manager.runtime
         target=runtime.targets.get(self.device_id)
-        return target.host if target else self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get(CONF_LOCAL_HOST,"")
+        return target.host if target else (runtime.internal_camera(self.device_id).host if runtime.internal_camera(self.device_id) else self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get(CONF_LOCAL_HOST,""))
 
     async def async_step_find_onvif(self,user_input=None):
         from .local_runtime import valid_host
@@ -296,6 +296,7 @@ class HybridOptionsFlow(OptionsFlow):
             known=self.config_entry.runtime_data.manager.runtime.verified_targets.get(self.device_id)
             if valid_host(host) and (known is None or known.host==host):
                 self.onvif_host=host
+                if self.config_entry.runtime_data.manager.runtime.internal_camera(self.device_id):return await self.async_step_onvif_credentials()
                 if matching_cameras(self.hass,host):return await self.async_step_onvif_select()
                 self.onvif_port=await discover_port(self.hass,host)
                 return await self.async_step_onvif_credentials()
@@ -304,21 +305,29 @@ class HybridOptionsFlow(OptionsFlow):
             probatio.Required(CONF_LOCAL_HOST,default=self._known_onvif_host()):str
         }))
 
+    def _finish_internal_onvif(self):
+        options=self.config_entry.options;all_devices=dict(options.get(CONF_DEVICE_OPTIONS,{}))
+        existing=dict(all_devices.get(self.device_id,{}))
+        existing.pop("local_camera_entity",None)
+        all_devices[self.device_id]=existing
+        return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:all_devices})
+
     async def async_step_onvif_select(self,user_input=None):
-        from .onvif_wizard import matching_cameras
+        from .onvif_wizard import matching_cameras,bound_entry
         choices=matching_cameras(self.hass,self.onvif_host)
         errors={}
         if user_input:
             source=user_input["local_camera_entity"]
-            if source not in dict(choices):errors["base"]="onvif_unavailable"
-            else:
-                options=self.config_entry.options;all_devices=dict(options.get(CONF_DEVICE_OPTIONS,{}))
-                existing=dict(all_devices.get(self.device_id,{}))
-                existing["local_camera_entity"]=source
-                # Existing stream binding must not force creation of another
-                # native device or change its credentials or privacy mode.
-                all_devices[self.device_id]=existing
-                return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:all_devices})
+            native=bound_entry(self.hass,self.onvif_host,source) if source in dict(choices) else None
+            if native:
+                runtime=self.config_entry.runtime_data.manager.runtime
+                # The user confirms an exact existing profile. Authenticate to
+                # that device directly and prove a real image before replacing
+                # the working native source. Never modify the native entry.
+                data=native.data
+                if await runtime.configure_internal_onvif(self.device_id,self.onvif_host,int(data.get("port",80)),data.get("username",""),data.get("password",""),verify_image=True):
+                    return self._finish_internal_onvif()
+            errors["base"]="onvif_unavailable"
         if not choices:return await self.async_step_onvif_credentials()
         opts=[selector.SelectOptionDict(value=k,label=v) for k,v in choices]
         field=probatio.Required("local_camera_entity",default=choices[0][0]) if len(choices)==1 else probatio.Required("local_camera_entity")
@@ -327,18 +336,17 @@ class HybridOptionsFlow(OptionsFlow):
         }))
 
     async def async_step_onvif_credentials(self,user_input=None):
-        from .onvif_wizard import setup_native_onvif
+        runtime=self.config_entry.runtime_data.manager.runtime
+        existing=runtime.internal_camera(self.device_id)
         errors={}
         if user_input is not None:
-            try:
-                choices=await setup_native_onvif(self.hass,self.onvif_host,int(user_input["port"]),user_input.get("username",""),user_input.get("password",""))
-            except Exception:choices=[]
-            if choices:return await self.async_step_onvif_select()
+            if await runtime.configure_internal_onvif(self.device_id,self.onvif_host,int(user_input["port"]),user_input.get("username",""),user_input.get("password","")):
+                return self._finish_internal_onvif()
             errors["base"]="onvif_setup_failed"
         return self.async_show_form(step_id="onvif_credentials",errors=errors,data_schema=probatio.Schema({
-            probatio.Required("port",default=getattr(self,"onvif_port",80)):int,
-            probatio.Optional("username",default="admin"):str,
-            probatio.Optional(probatio.Secret("password"),default=""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+            probatio.Required("port",default=existing.port if existing else getattr(self,"onvif_port",80)):int,
+            probatio.Optional("username",default=existing.username if existing else "admin"):str,
+            probatio.Optional(probatio.Secret("password"),default=existing.password if existing else ""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
         }))
 
     async def async_step_view_onvif_credentials(self,user_input=None):
@@ -348,10 +356,11 @@ class HybridOptionsFlow(OptionsFlow):
         source=self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get("local_camera_entity")
         native=bound_entry(self.hass,host,source)
         if user_input is not None:return await self.async_step_camera_menu()
-        if native:
+        internal=self.config_entry.runtime_data.manager.runtime.internal_camera(self.device_id)
+        if internal or native:
             return self.async_show_form(step_id="view_onvif_credentials",data_schema=probatio.Schema({
-                probatio.Optional("username",default=native.data.get("username","")):str,
-                probatio.Optional(probatio.Secret("password"),default=native.data.get("password","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+                probatio.Optional("username",default=internal.username if internal else native.data.get("username","")):str,
+                probatio.Optional(probatio.Secret("password"),default=internal.password if internal else native.data.get("password","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
             }))
         # No password is known/retrievable for an unconfigured camera. Give
         # the admin an actual random default to set on their camera.
@@ -363,7 +372,7 @@ class HybridOptionsFlow(OptionsFlow):
         return await self.async_step_camera_menu()
 
     async def async_step_secure_onvif(self,user_input=None):
-        from .onvif_wizard import bound_entry,generate_password,setup_native_onvif,reconfigure_native_onvif
+        from .onvif_wizard import bound_entry,generate_password
         from .onvif_provision import PasswordOutcome
         runtime=self.config_entry.runtime_data.manager.runtime
         sess=runtime.sessions.get(self.device_id)
@@ -372,6 +381,7 @@ class HybridOptionsFlow(OptionsFlow):
             return self.async_show_form(step_id="secure_onvif_unavailable")
         existing=self.config_entry.options.get(CONF_DEVICE_OPTIONS,{}).get(self.device_id,{}).get("local_camera_entity")
         native=bound_entry(self.hass,host,existing)
+        internal=runtime.internal_camera(self.device_id)
         if not hasattr(self,"generated_new_password"):self.generated_new_password=generate_password()
         errors={}
         if user_input is not None:
@@ -384,11 +394,8 @@ class HybridOptionsFlow(OptionsFlow):
                     self.onvif_host=host
                     port=int(user_input["port"])
                     username=user_input.get("username","admin")
-                    try:
-                        if native:choices=await reconfigure_native_onvif(self.hass,native,host,port,username,new)
-                        else:choices=await setup_native_onvif(self.hass,host,port,username,new)
-                    except Exception:choices=[]
-                    if choices:return await self.async_step_onvif_select()
+                    if await runtime.configure_internal_onvif(self.device_id,host,port,username,new):
+                        return self._finish_internal_onvif()
                     # Password changed per camera report. Do not rotate again
                     # on failure; the saved new credential can be used to
                     # complete native setup/reconfigure.
@@ -405,9 +412,9 @@ class HybridOptionsFlow(OptionsFlow):
                     if outcome==PasswordOutcome.UNKNOWN:
                         return self.async_show_form(step_id="secure_onvif_unknown")
         return self.async_show_form(step_id="secure_onvif",errors=errors,data_schema=probatio.Schema({
-            probatio.Optional("username",default=native.data.get("username","admin") if native else "admin"):str,
-            probatio.Required("port",default=int(native.data.get("port",80)) if native else 80):int,
-            probatio.Optional(probatio.Secret("current_password"),default=native.data.get("password","") if native else ""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            probatio.Optional("username",default=internal.username if internal else (native.data.get("username","admin") if native else "admin")):str,
+            probatio.Required("port",default=internal.port if internal else (int(native.data.get("port",80)) if native else 80)):int,
+            probatio.Optional(probatio.Secret("current_password"),default=internal.password if internal else (native.data.get("password","") if native else "")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
             probatio.Required(probatio.Secret("new_password"),default=self.generated_new_password):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
             probatio.Required("confirm",default=False):bool
         }))

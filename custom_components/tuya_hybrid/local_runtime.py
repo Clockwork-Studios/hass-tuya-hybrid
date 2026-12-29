@@ -15,6 +15,7 @@ from .hybrid_state import HybridState
 from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
 from .native_account_adapter import NativeCloudSender
 from .local_profiles import explicit_profile
+from .internal_onvif import CameraCredentials,discover_stream
 from .offline_catalogue import CONF_OFFLINE_STARTUP, snapshot_device, cache_envelope, account_binding
 from .onvif_provision import supports_provisioning,encode_password_change,parse_password_response,PasswordOutcome
 from .const import TUYA_HA_SIGNAL_UPDATE_ENTITY
@@ -292,6 +293,10 @@ class HybridRuntime:
         self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True)
         self.offline_store=offline_store or Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True)
         self.offline_saved=set()
+        self.onvif_store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.onvif_credentials",private=True,atomic_writes=True)
+        self.onvif_credentials={}
+        self.onvif_streams={}
+        self.onvif_locks={}
         self.cache_binding=account_binding(getattr(manager,"source",entry))
 
         self.cleanup_task=None;self.prune_removed=0;self.prune_completed=False;self.prune_protected=0;self.reconnect_task=None;self.cloud_reconnect_error=None
@@ -311,6 +316,63 @@ class HybridRuntime:
             if manual and manual!=target:continue
             self.verified_targets[did]=target
             self.targets.setdefault(did,target)
+
+    async def load_internal_onvif(self):
+        saved=await self.onvif_store.async_load() or {}
+        if saved.get("account_binding")!=(self.cache_binding or f"entry:{self.entry.entry_id}"):return
+        for did,row in saved.get("cameras",{}).items():
+            if did not in self.manager.device_map:continue
+            try:credential=CameraCredentials(**row)
+            except (TypeError,ValueError):continue
+            target=self.verified_targets.get(did) or self.targets.get(did)
+            if target and target.host!=credential.host:continue
+            self.onvif_credentials[did]=credential
+
+    def internal_camera(self,did):
+        if self.policy(did).mode==Mode.CLOUD_ONLY:return None
+        credential=self.onvif_credentials.get(did)
+        target=self.verified_targets.get(did) or self.targets.get(did)
+        return credential if credential and (not target or target.host==credential.host) else None
+
+    async def configure_internal_onvif(self,did,host,port,username,password,*,verify_image=False):
+        # Identity and private host are checked before any network call.
+        device=self.manager.device_map.get(did)
+        target=self.verified_targets.get(did) or self.targets.get(did)
+        if not device or device.category not in ("sp","dghsxj","cdsxj") or (target and target.host!=host):
+            return False
+        try:
+            credential=CameraCredentials(host,port,username,password)
+            source=await discover_stream(credential)
+            if verify_image:
+                from homeassistant.components import ffmpeg
+                async with asyncio.timeout(15):
+                    image=await ffmpeg.async_get_image(self.hass,source)
+                if not image or not image.startswith(b"\xff\xd8") or not image.endswith(b"\xff\xd9"):return False
+        except Exception:
+            return False
+        # Persist only after authenticated ONVIF discovery succeeded. Private
+        # store is separate from account cache, options, and diagnostics.
+        candidate={**self.onvif_credentials,did:credential}
+        try:await self.onvif_store.async_save({"account_binding":self.cache_binding or f"entry:{self.entry.entry_id}","cameras":{k:v.as_private_dict() for k,v in candidate.items()}})
+        except Exception:return False
+        self.onvif_credentials=candidate
+        self.onvif_streams[did]=(source,time.monotonic())
+        return True
+
+    async def internal_stream(self,did):
+        credential=self.internal_camera(did)
+        if not credential or self.stopped:return None
+        lock=self.onvif_locks.setdefault(did,asyncio.Lock())
+        async with lock:
+            cached=self.onvif_streams.get(did)
+            if cached and time.monotonic()-cached[1]<20:return cached[0]
+            try:
+                source=await discover_stream(credential)
+            except Exception:
+                self.onvif_streams.pop(did,None)
+                return None
+            self.onvif_streams[did]=(source,time.monotonic())
+            return source
 
     def mark_verified(self,device):
         did=device.id
@@ -395,7 +457,7 @@ class HybridRuntime:
         return source if entry and entry.platform=="onvif" and source.startswith("camera.") else None
 
     def visible(self,device):
-        if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and self.local_camera_entity(device.id):
+        if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and (self.internal_camera(device.id) or self.local_camera_entity(device.id)):
             return True
         # Cloud accounts can span multiple homes. A local-capable model is
         # not evidence that this instance has ever reached that physical device.
@@ -415,6 +477,8 @@ class HybridRuntime:
     def observe_local(self,device,values):
         if self.stopped:return
         state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
+        if "basic_private" in values and device.status.get("basic_private")!=values["basic_private"]:
+            self.onvif_streams.pop(device.id,None)
         for code,value in values.items():state.observe("local",code,value,now)
         self.apply(device,values.keys())
         if values:self.mark_verified(device)
@@ -549,6 +613,8 @@ class HybridRuntime:
             except asyncio.CancelledError:pass
         await asyncio.gather(*(s.close() for s in self.sessions.values()),return_exceptions=True)
         self.sessions.clear()
+        self.onvif_streams.clear()
+        self.onvif_credentials.clear()
 
 
 class BorrowedManager:

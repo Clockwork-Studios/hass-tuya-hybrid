@@ -1600,21 +1600,21 @@
       },
       "find_onvif": {
         "title": "Find local ONVIF camera",
-        "description": "Match this verified LAN address with native ONVIF profiles, or configure a new native ONVIF entry.",
+        "description": "Connect directly to this verified private camera. If an existing ONVIF camera matches, you can adopt its credentials without creating a separate integration.",
         "data": {
           "host": "Camera LAN address"
         }
       },
       "onvif_select": {
         "title": "Select local camera profile",
-        "description": "Confirm the ONVIF profile to use for local video. The existing camera configuration is unchanged.",
+        "description": "Confirm the matching existing camera. Hybrid will authenticate directly and verify an image before replacing its legacy stream link. Existing ONVIF settings are unchanged.",
         "data": {
           "local_camera_entity": "ONVIF camera"
         }
       },
       "onvif_credentials": {
         "title": "Configure ONVIF connection",
-        "description": "Enable ONVIF in your camera settings if needed and enter its local ONVIF credentials. They are retained by the native ONVIF integration rather than copied to Hybrid.",
+        "description": "Enable ONVIF in the camera settings if needed and enter its local credentials. Hybrid stores them privately and connects directly.",
         "data": {
           "port": "ONVIF port",
           "username": "Username",
@@ -1626,7 +1626,7 @@
         "description": "Copy the existing password for another trusted local application. Editing these fields does not change the camera; return to setup for credential changes.",
         "data": {
           "username": "Username",
-          "password": "Stored native ONVIF password"
+          "password": "Stored ONVIF password"
         }
       },
       "generate_onvif_password": {
@@ -1667,7 +1667,7 @@
     "error": {
       "invalid_local_endpoint": "Use a private IPv4 address, supported protocol and private RTSP URL.",
       "onvif_unavailable": "The selected matching local ONVIF stream is not available.",
-      "onvif_setup_failed": "The native ONVIF setup did not succeed. Verify ONVIF is enabled, port and camera credentials.",
+      "onvif_setup_failed": "Hybrid could not authenticate to this local ONVIF camera or find a compatible stream. Check its address, port and credentials.",
       "secure_confirm": "Confirm you saved the new password before continuing.",
       "invalid_password": "Choose a distinct strong password accepted by your camera.",
       "onvif_old_password": "The camera rejected the current password.",
