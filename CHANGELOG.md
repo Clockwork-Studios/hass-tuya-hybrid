@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 (development)
+
+- Discover Tuya 3.5 devices via bounded local-network discovery broadcasts.
+- Only show authenticated, observed local devices (including their last verified LAN endpoints) unless cloud-only discovery is explicitly enabled.
+- Add a product-scoped camera profile and optional existing LocalTuya endpoint/key reuse; local ONVIF video remains independent.
+- Require fresh local status readback; never replay an uncertain write, including a wire dialect change.
+- Resolve native translations and add original Marketplace brand assets.
+
 ## 0.1.0 (development)
 
 - Native Home Assistant Tuya entity and device semantics with an independent integration domain.

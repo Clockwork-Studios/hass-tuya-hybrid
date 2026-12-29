@@ -8,9 +8,9 @@ Under development. This is **not** a replacement for a working installation yet.
 
 ## Installation (when a beta release is available)
 
-Open Settings → Marketplace → Add from link, and add `Clockwork-Studios/hass-tuya-hybrid` as an integration. Restart Home Assistant, then add Tuya Hybrid in Settings → Devices & services. The integration has its own domain and will not overwrite native Tuya or LocalTuya.
+Open Settings → Marketplace → Add from link, and add `Clockwork-Studios/hass-tuya-hybrid` as an integration. Restart Home Assistant, then add Tuya Hybrid in Settings → Devices & services. The integration has its own domain and will not overwrite native Tuya or LocalTuya. When cloud-only devices are excluded, devices appear after successful authenticated local discovery; previously verified devices retain their identity if temporarily offline.
 
-Select an existing native account (recommended for side-by-side testing) or sign in with Smart Life/Tuya Smart using its QR code. In the integration's options, configure whether to include cloud-only devices, permit fallback, permit cloud camera video, and manually specify private LAN endpoints when discovery is unavailable. Installing the integration does not enable ONVIF or change camera credentials.
+Select an existing native account (recommended for side-by-side testing) or sign in with Smart Life/Tuya Smart using its QR code. In the integration's options, configure whether to include cloud-only devices, permit fallback, permit cloud camera video, and manually specify private LAN endpoints when discovery is unavailable. A reviewed SC013HA camera profile can reuse an explicitly matching existing LocalTuya endpoint while retaining an existing ONVIF stream. Installing the integration does not enable ONVIF or change camera credentials.
 
 Avoid simultaneous independent local clients on devices that only accept one LAN connection. Keep the original integration installed until the migration has been tested against your devices and automations.
 

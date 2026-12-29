@@ -14,8 +14,10 @@ from .hybrid_transport import Command, Delivery, Mode, Policy, Receipt, Router
 from .hybrid_state import HybridState
 from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
 from .native_account_adapter import NativeCloudSender
+from .local_profiles import explicit_profile
 from .const import TUYA_HA_SIGNAL_UPDATE_ENTITY
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.storage import Store
 
 _LOGGER=logging.getLogger(__name__)
 CONF_NATIVE_ENTRY="native_entry"
@@ -45,13 +47,14 @@ class Target:
             raise ValueError("Invalid private LAN target")
 
 
-def derive_raw_schemas(device, observations):
+def derive_raw_schemas(device, observations, local_strategy=None):
     """Only derive access/range where native strategy and a real raw value agree."""
     result=[]
+    local_strategy=device.local_strategy if local_strategy is None else local_strategy
     for raw_id,raw in observations.items():
         try:dp=int(raw_id)
         except (TypeError,ValueError):continue
-        strategy=device.local_strategy.get(dp,device.local_strategy.get(str(dp)))
+        strategy=local_strategy.get(dp,local_strategy.get(str(dp)))
         if not isinstance(strategy,dict):continue
         code=strategy.get("status_code");cfg=strategy.get("config_item") or {}
         func=device.function.get(code);status=device.status_range.get(code)
@@ -106,17 +109,18 @@ class Session:
         if self.closed:return False
         if self.protocol is not None and self.protocol.is_connected and self.mapping:return True
         await self.close_protocol()
-        key=getattr(self.device,"local_key",None)
+        key=self.runtime.local_key(self.device)
         if not isinstance(key,str) or len(key)!=16:self.last_error="missing_key";return False
         try:
             self.protocol=await asyncio.wait_for(pytuya.connect(
                 self.target.host,self.device.id,key,float(self.target.protocol),False,listener=self),8)
-            self.protocol.add_dps_to_request([int(k) for k in self.device.local_strategy if str(k).isdigit()])
-            status=await asyncio.wait_for(self.protocol.status(),8)
+            strategy=self.runtime.effective_strategy(self.device)
+            self.protocol.add_dps_to_request([int(k) for k in strategy if str(k).isdigit()])
+            status=await asyncio.wait_for(self.protocol.status_fresh(),8)
             if not isinstance(status,dict) or not status:raise ValueError("No local status")
             self.raw.update(status)
-            schemas=derive_raw_schemas(self.device,self.raw)
-            self.mapping=build_strategy_map(support_local=bool(getattr(self.device,"support_local",False)),local_strategy=self.device.local_strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
+            schemas=derive_raw_schemas(self.device,self.raw,strategy)
+            self.mapping=build_strategy_map(support_local=bool(strategy),local_strategy=strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
             if not self.mapping.bindings and not self.mapping.decoders:
                 raise ValueError("No verified strategy mapping")
             self.last_error=None
@@ -132,7 +136,7 @@ class Session:
         async with self.lock:
             if not await self.ensure():return
             try:
-                result=await asyncio.wait_for(self.protocol.status(),8)
+                result=await asyncio.wait_for(self.protocol.status_fresh(),8)
                 if isinstance(result,dict):
                     self.raw.update(result)
                     self.last_read=time.monotonic()
@@ -149,20 +153,31 @@ class Session:
                 return Receipt("local",Delivery.NOT_SENT,"Local mapping changed")
             current={b.dp:b for b in self.mapping.bindings}
             if any(not current[dp].validate(v) for dp,v in values.items()):return Receipt("local",Delivery.REJECTED,"Local range changed")
+            before=dict(self.raw)
+            send_error=None
             try:
                 await asyncio.wait_for(self.protocol.set_dps({str(k):v for k,v in values.items()}),8)
-            except Exception:
-                await self.close_protocol()
-                return Receipt("local",Delivery.UNKNOWN,"Local delivery uncertain")
+            except Exception as exc:
+                send_error=type(exc).__name__
+                self.last_error=send_error
+            # Failed/absent write ACK can occur even when the device accepted
+            # the packet. A single read-only fresh query is safe; never replay.
             try:
-                status=await asyncio.wait_for(self.protocol.status(),8)
-                if isinstance(status,dict):
+                if self.protocol is None or not self.protocol.is_connected:
+                    raise ConnectionError("Local connection closed")
+                status=await asyncio.wait_for(self.protocol.status_fresh(),8)
+                if isinstance(status,dict) and status:
                     self.raw.update(status);self.last_read=time.monotonic()
                     if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
-                    if all(status.get(str(k),status.get(k))==v for k,v in values.items()):
-                        return Receipt("local",Delivery.CONFIRMED,"Local readback matches")
-            except Exception:pass
-            return Receipt("local",Delivery.UNKNOWN,"Local readback not confirmed")
+                    all_match=all(status.get(str(k),status.get(k))==v for k,v in values.items())
+                    observed_change=any(before.get(str(k),before.get(k))!=v for k,v in values.items())
+                    if all_match and (send_error is None or observed_change):
+                        self.last_error=None
+                        return Receipt("local",Delivery.CONFIRMED,"Fresh local readback matches")
+            except Exception as exc:
+                self.last_error=send_error or type(exc).__name__
+                await self.close_protocol()
+            return Receipt("local",Delivery.UNKNOWN,"Local delivery or fresh readback not confirmed")
 
     async def close_protocol(self):
         proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0
@@ -181,11 +196,37 @@ class HybridRuntime:
         self.hass=hass;self.entry=entry;self.manager=manager
         self.targets={};self.sessions={};self.states={};self.locks={}
         self.discovery=None;self.poller=None;self.stopped=False;self.last_discovery=0
+        self.verified_targets={};self.announced=set();self.on_local_verified=None
+        self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets")
+        self.cleanup_task=None
         for device in manager.device_map.values():
             self.ingest_cloud(device,dict(getattr(device,"status",{})),notify=False)
         for did,cfg in entry.options.get(CONF_DEVICE_OPTIONS,{}).items():
             try:self.targets[did]=Target(cfg[CONF_LOCAL_HOST],cfg[CONF_PROTOCOL])
             except (KeyError,ValueError,TypeError):continue
+
+    async def load_verified_targets(self):
+        saved=await self.store.async_load() or {}
+        for did,item in saved.items():
+            if did not in self.manager.device_map:continue
+            try:target=Target(item["host"],item["protocol"])
+            except (KeyError,ValueError,TypeError):continue
+            manual=self.targets.get(did)
+            if manual and manual!=target:continue
+            self.verified_targets[did]=target
+            self.targets.setdefault(did,target)
+
+    def mark_verified(self,device):
+        did=device.id
+        target=self.targets.get(did)
+        if not target:return
+        previous=self.verified_targets.get(did)
+        self.verified_targets[did]=target
+        if previous!=target:
+            self.store.async_delay_save(lambda:{k:{"host":v.host,"protocol":v.protocol} for k,v in self.verified_targets.items()},3)
+        if did not in self.announced and self.visible(device) and self.on_local_verified:
+            self.announced.add(did)
+            self.on_local_verified(device)
 
     def policy(self,did):
         item=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
@@ -193,9 +234,37 @@ class HybridRuntime:
         except ValueError:mode=Mode.LOCAL_FIRST
         return Policy(mode,self.entry.options.get(CONF_CLOUD_FALLBACK,True),self.entry.options.get(CONF_INCLUDE_CLOUD_ONLY,False))
 
-    def local_capable(self,device):
+    def explicit_target(self,device):
+        cfg=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(device.id,{})
+        try:return Target(cfg[CONF_LOCAL_HOST],cfg[CONF_PROTOCOL])
+        except (KeyError,ValueError,TypeError):return None
+
+    def effective_strategy(self,device):
+        if getattr(device,"support_local",False):
+            return getattr(device,"local_strategy",{})
+        # A known profile is allowed only after a matching explicit LAN
+        # endpoint is configured; cloud-only flags alone never trigger a probe.
+        if self.explicit_target(device):
+            return explicit_profile(device)
+        return {}
+
+    def local_key(self,device):
         key=getattr(device,"local_key",None)
-        return bool(getattr(device,"support_local",False) and not getattr(device,"sub",False) and isinstance(key,str) and len(key)==16)
+        if isinstance(key,str) and len(key)==16:return key
+        target=self.explicit_target(device)
+        if not target or not explicit_profile(device):return None
+        # Reuse an explicitly matching, existing LocalTuya device configuration
+        # without exporting its key, changing it, or enabling the integration.
+        for entry in self.hass.config_entries.async_entries("localtuya"):
+            data=entry.data.get("devices",{}).get(device.id,{})
+            if data.get("host")==target.host and str(data.get("protocol_version"))==target.protocol:
+                key=data.get("local_key")
+                if isinstance(key,str) and len(key)==16:return key
+        return None
+
+    def local_capable(self,device):
+        key=self.local_key(device)
+        return bool(self.effective_strategy(device) and not getattr(device,"sub",False) and isinstance(key,str) and len(key)==16)
 
     def local_camera_entity(self,did):
         cfg=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
@@ -208,7 +277,10 @@ class HybridRuntime:
     def visible(self,device):
         if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and self.local_camera_entity(device.id):
             return True
-        return self.policy(device.id).include(local_capable=self.local_capable(device),cloud_capable=True)
+        # Cloud accounts can span multiple homes. A local-capable model is
+        # not evidence that this instance has ever reached that physical device.
+        policy=self.policy(device.id)
+        return policy.include(local_capable=device.id in self.verified_targets,cloud_capable=True) and (policy.mode!=Mode.CLOUD_ONLY or policy.include_cloud_only)
 
     def notify(self,did,keys):
         if not self.stopped:async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",keys,None)
@@ -225,6 +297,7 @@ class HybridRuntime:
         state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
         for code,value in values.items():state.observe("local",code,value,now)
         self.apply(device,values.keys())
+        if values:self.mark_verified(device)
         self.notify(device.id,list(values))
 
     def invalidate_local(self,device):
@@ -233,7 +306,7 @@ class HybridRuntime:
         if keys:self.notify(device.id,keys)
     def cloud_state_allowed(self,device):
         p=self.policy(device.id)
-        return p.mode==Mode.CLOUD_ONLY or p.mode==Mode.LOCAL_FIRST and (p.cloud_fallback or (not self.local_capable(device) and p.include_cloud_only))
+        return p.mode==Mode.CLOUD_ONLY or p.mode==Mode.LOCAL_FIRST and (p.cloud_fallback or (device.id not in self.verified_targets and p.include_cloud_only))
     def apply(self,device,keys):
         state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
         policy=self.policy(device.id)
@@ -268,6 +341,7 @@ class HybridRuntime:
         except (OSError,RuntimeError):
             self.discovery.close();self.discovery=None
             _LOGGER.warning("Local Tuya passive discovery unavailable; manual hosts and cloud policy remain usable")
+    def start_polling(self):
         self.poller=self.hass.async_create_background_task(self.poll_loop(),"tuya_hybrid_poll")
 
     async def session(self,device):
@@ -296,7 +370,7 @@ class HybridRuntime:
             for did in tuple(self.targets):
                 if self.stopped:break
                 device=self.manager.device_map.get(did)
-                if device and self.visible(device):
+                if device and self.local_capable(device) and self.policy(did).mode!=Mode.CLOUD_ONLY:
                     session=await self.session(device)
                     if session:await session.poll()
             await asyncio.sleep(20)
@@ -313,13 +387,15 @@ class HybridRuntime:
                 return await sess.send(values)
             cloud=NativeCloudSender(device.id,self.manager.send_commands,self.hass.async_add_executor_job,lambda:bool(getattr(device,"online",False)))
             router=Router(policy,sess.mapping.bindings if sess and sess.mapping else (),local_send,cloud,set(device.function))
-            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=self.local_capable(device),cloud_capable=bool(getattr(device,"online",False)))
+            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=device.id in self.verified_targets,cloud_capable=bool(getattr(device,"online",False)))
 
     async def close(self):
         self.stopped=True
         for did in self.states:
             async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",None,None)
         if self.discovery:self.discovery.close()
+        if self.cleanup_task:
+            self.cleanup_task.cancel()
         if self.poller:
             self.poller.cancel()
             try:await self.poller

@@ -39,7 +39,12 @@ class Manager:
             "mode":(4,"Enum",{"range":["cold","wet","wind"]},True),
             "windspeed":(5,"Enum",{"range":["1","3"]},True)
         },{"switch":True,"temp_set":24,"temp_current":26,"mode":"cold","windspeed":"1"})
-        for device in (plug,ac):self.device_map[device.id]=device
+        remote=device_fixture("fixture-remote","Other site light","dd",{"switch_led":(20,"Boolean",{},True)},{"switch_led":False})
+        camera=device_fixture("fixture-camera","Fixture Camera","sp",{
+            "basic_private":(105,"Boolean",{},True),"motion_switch":(134,"Boolean",{},True)
+        },{"basic_private":False,"motion_switch":True})
+        camera.product_id="4ytpmbeshyoy9rkr";camera.support_local=False;camera.local_strategy={};camera.local_key=None
+        for device in (plug,ac,remote,camera):self.device_map[device.id]=device
         self.mq=None;self.cloud_calls=[];self.listeners=set()
     def refresh_mq(self):pass
     def add_device_listener(self,listener):self.listeners.add(listener)
@@ -51,6 +56,7 @@ class FakeProtocol:
     def __init__(self,values=None):self.values=values or {"20":False,"21":500};self.calls=[]
     def add_dps_to_request(self,ids):pass
     async def status(self):return self.values.copy()
+    async def status_fresh(self):return self.values.copy()
     async def set_dps(self,values):self.calls.append(values.copy());self.values.update(values);return True
     async def close(self):self.is_connected=False
 
@@ -62,12 +68,12 @@ async def main():
     assert discovery_endpoints(adapters)==[("192.168.12.2","192.168.15.255")]
     print("Active discovery packet and local broadcast boundaries verified",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
-    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"})
+    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=FakeProtocol({"105":False,"134":True})
     def initialize(listener):
         register_tuya_quirks()
         listener.manager=manager
     async def connect(*args,**kwargs):
-        return {"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac}[args[0]]
+        return {"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera}[args[0]]
     async def discovery_start(self):
         for did,ip in (("fixture-device","192.168.0.123"),("fixture-plug","192.168.0.124"),("fixture-ac","192.168.0.125")):
             self.device_found({"gwId":did,"ip":ip,"version":"3.3"})
@@ -85,13 +91,14 @@ async def main():
         assert flow["type"]=="create_entry"
         entry=flow["result"]
         print("Native user-code and QR flow completed against synthetic login",flush=True)
+        await asyncio.sleep(0.2)
         await hass.async_block_till_done()
         print("HA entry state:",entry.state,flush=True)
         assert entry.state.value=="loaded"
         registry=er.async_get(hass);entries=er.async_entries_for_config_entry(registry,entry.entry_id)
         lights=[e.entity_id for e in entries if e.entity_id.startswith("light.")]
         print("Synthetic native entities:",len(entries),lights,flush=True)
-        assert lights and not any("cloud-fixture" in e.unique_id for e in entries)
+        assert lights and not any("cloud-fixture" in e.unique_id or "fixture-remote" in e.unique_id for e in entries)
         await hass.services.async_call("light","turn_on",{"entity_id":lights[0],"brightness":180},blocking=True)
         await hass.async_block_till_done()
         print("Local batch count:",len(proto.calls),"cloud calls:",len(manager.cloud_calls),flush=True)
@@ -132,6 +139,7 @@ async def main():
         get_entry=hass.config_entries.async_get_entry
         def entries(domain=None,*args,**kwargs):
             if domain=="tuya":return [source]
+            if domain=="localtuya":return [SimpleNamespace(data={"devices":{"fixture-camera":{"host":"192.168.0.126","protocol_version":"3.4","local_key":"1234567890123456"}}})]
             return get_entries(domain,*args,**kwargs)
         def one_entry(entry_id):
             return source if entry_id==source.entry_id else get_entry(entry_id)
@@ -144,6 +152,7 @@ async def main():
             flow=await hass.config_entries.flow.async_configure(flow["flow_id"],{"native_entry":source.entry_id})
             assert flow["type"]=="create_entry"
             borrowed=flow["result"]
+            await asyncio.sleep(0.2)
             await hass.async_block_till_done()
             assert borrowed.state.value=="loaded"
             assert dict(borrowed.data)=={"native_entry":source.entry_id}
@@ -154,6 +163,23 @@ async def main():
             result=await borrowed.runtime_data.manager.runtime.send(own,[{"code":"switch_led","value":True}])
             assert result.transport=="local" and original.status==old
             assert len(manager.listeners)==1
+            runtime=borrowed.runtime_data.manager.runtime
+            assert "fixture-remote" not in borrowed.runtime_data.manager.device_map
+            assert "fixture-camera" not in borrowed.runtime_data.manager.device_map
+            # Configured camera endpoint must match the exact existing LocalTuya
+            # ID/address/protocol, never just a similar name.
+            flow=await hass.config_entries.options.async_init(borrowed.entry_id)
+            flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"next_step_id":"device"})
+            flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"device_id":"fixture-camera"})
+            flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"host":"192.168.0.126","protocol":"3.4","transport_mode":"local_only","local_stream":"","local_camera_entity":""})
+            assert flow["type"]=="create_entry"
+            await asyncio.sleep(0.4);await hass.async_block_till_done()
+            runtime=borrowed.runtime_data.manager.runtime
+            cam=runtime.manager.device_map["fixture-camera"]
+            assert runtime.local_capable(cam) and runtime.local_key(cam)=="1234567890123456"
+            assert "fixture-camera" in runtime.verified_targets and cam.status["basic_private"] is False
+            assert not camera.calls
+            print("Exact camera product profile and borrowed existing endpoint: local reads, no writes",flush=True)
             assert await hass.config_entries.async_unload(borrowed.entry_id)
             assert not manager.listeners
             print("Borrowed account: QR-free setup, independent state, local write and detach verified",flush=True)

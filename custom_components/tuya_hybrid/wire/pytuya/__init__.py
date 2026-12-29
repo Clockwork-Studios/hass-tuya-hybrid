@@ -806,6 +806,10 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
 
         # Perform a new exchange (once) if we switched device type
         if dev_type != self.dev_type:
+            if command in (CMDType.CONTROL, CMDType.CONTROL_NEW):
+                # A control request may already have been applied. Never
+                # repeat an uncertain write when the wire dialect changes.
+                raise RuntimeError("Device dialect changed during control")
             self.debug(
                 "Re-send %s due to device type change (%s -> %s)",
                 command,
@@ -827,6 +831,13 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 self.dps_cache["parent"].update(status["dps"])
 
         return self.dps_cache.get(cid or "parent", {})
+
+    async def status_fresh(self,cid=None):
+        """Return only an actual DP_QUERY response, never the old cache."""
+        response=await self.exchange(command=CMDType.DP_QUERY,nodeID=cid)
+        if not isinstance(response,dict) or not isinstance(response.get("dps"),dict) or not response["dps"]:
+            raise TimeoutError("No fresh local datapoint response")
+        return dict(response["dps"])
 
     async def heartbeat(self):
         """Send a heartbeat message."""

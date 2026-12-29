@@ -7,7 +7,7 @@ from tuya_sharing import Manager
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
-from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -53,6 +53,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     entry.runtime_data = listener
     raw_manager = listener.manager
     runtime = HybridRuntime(hass, entry, raw_manager)
+    await runtime.load_verified_targets()
     manager = HybridManager(raw_manager, runtime)
     listener.manager = manager
     if native_id:
@@ -73,8 +74,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     # Register known device IDs
     device_registry = dr.async_get(hass)
     for device in manager.device_map.values():
-        # Register quirk, and add device to the device registry
         listener.async_register_device(device_registry, device)
+        runtime.announced.add(device.id)
 
     await runtime.start()
     try:
@@ -83,6 +84,45 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
         await runtime.close()
         if native_id:raw_manager.remove_device_listener(listener)
         raise
+    # Native platform listeners are now installed; newly verified local
+    # devices can appear immediately without a reload.
+    from homeassistant.helpers.dispatcher import async_dispatcher_send
+    from .const import TUYA_DISCOVERY_NEW
+    @callback
+    def local_verified(device):
+        listener.async_register_device(device_registry,device)
+        async_dispatcher_send(hass,TUYA_DISCOVERY_NEW,[device.id])
+    runtime.on_local_verified=local_verified
+    # Discovery could finish while the platforms were being forwarded.
+    for device in manager.device_map.values():
+        if device.id not in runtime.announced:
+            runtime.announced.add(device.id)
+            local_verified(device)
+    runtime.start_polling()
+
+    async def prune_old_registry():
+        # Upgrade from the old local-capable filter: give discovery a fair
+        # window to preserve known local entities, then clean only this entry.
+        import asyncio
+        await asyncio.sleep(40)
+        if runtime.stopped:return
+        allowed=set(manager.device_map)
+        registry=er.async_get(hass)
+        for device_entry in dr.async_entries_for_config_entry(device_registry,entry.entry_id):
+            ids={did for domain,did in device_entry.identifiers if domain==DOMAIN}
+            if not ids or ids&allowed:continue
+            # Remove Hybrid's auto-created stale entity records only. Never
+            # touch another account, native Tuya, LocalTuya or ONVIF.
+            owned=[entity for entity in er.async_entries_for_device(registry,device_entry.id,include_disabled_entities=True) if entity.config_entry_id==entry.entry_id]
+            if device_entry.name_by_user or device_entry.area_id or any(e.name or e.area_id or e.labels or e.aliases for e in owned):
+                # Preserve explicit user customisation rather than silently
+                # deleting it on a change to visibility policy.
+                continue
+            for entity in owned:registry.async_remove(entity.entity_id)
+            if device_entry.config_entries=={entry.entry_id}:
+                device_registry.async_remove_device(device_entry.id)
+    runtime.cleanup_task=hass.async_create_background_task(prune_old_registry(),"tuya_hybrid_prune_old_registry")
+
     # If the device does not register any entities,
     # the device does not need to subscribe
     # So the subscription is here
