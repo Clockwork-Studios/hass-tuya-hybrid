@@ -14,9 +14,10 @@ class HybridState:
         old=observations.get(source)
         if old and timestamp<=old.timestamp:return False
         observations[source]=Observation(value,source,timestamp);return True
-    def invalidate(self,source:str):
+    def invalidate(self,source:str,codes=None):
         affected=[]
         for code,observations in self._values.items():
+            if codes is not None and code not in codes:continue
             if source in observations:
                 observations.pop(source);affected.append(code)
         return affected

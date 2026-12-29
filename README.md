@@ -38,3 +38,27 @@ the Tuya offline catalogue. Uncertain control writes settle and read back
 actual state without raising a transient error or repeating the action. Explicit
 invalid/rejected commands still report errors. ONVIF password rotation remains
 explicitly confirmed and is never retried on an ambiguous result.
+
+### Shared account ownership (0.1.7)
+Choose the existing native account at initial setup. Leave it active, or
+explicitly request takeover once Hybrid has verified a local device. An
+existing Hybrid entry can transfer the same login using **Account ownership /
+native Tuya** in its options. Transfer stops native first, then uses its
+current grant in Hybrid without a new QR scan; it verifies the independent
+cloud session and previously verified LAN devices, restoring the native entry
+on failure. Existing entity IDs, options, local cache and internal ONVIF
+credentials remain associated with the exact same account.
+
+Hybrid's standalone setup and same-account reauthentication still use the
+native Tuya QR protocol. Token refreshes update Hybrid's credential data and
+the disabled native entry for hand-back. Use the ownership menu to return
+ownership before enabling native again; this stops Hybrid's SDK before
+starting native and changes Hybrid back to borrowing. Do not enable two
+independent SDK sessions with the same grant. Existing native entities become
+unavailable when native is disabled: migrate automations and confirm any
+unmatched controls before transfer. The old native entry is retained, not
+deleted.
+
+Authenticated datapoints first reported after the initial local handshake
+now extend the live mapping; invalid raw types invalidate only affected local
+observations. No speculative writes or reconnect are needed to learn them.

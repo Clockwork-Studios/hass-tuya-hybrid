@@ -31,7 +31,7 @@ class Manager:
         self.device_map={"fixture-device":synthetic_device()}
         cloud=synthetic_device();cloud.id="cloud-fixture";cloud.name="Cloud-only test";cloud.support_local=False;cloud.local_key=None;cloud.local_strategy={}
         self.device_map[cloud.id]=cloud
-        plug=device_fixture("fixture-plug","Fixture Plug","cz",{"switch_1":(1,"Boolean",{},True)},{"switch_1":False})
+        plug=device_fixture("fixture-plug","Fixture Plug","cz",{"switch_1":(1,"Boolean",{},True),"cur_current":(2,"Integer",{"min":0,"max":20000,"step":1,"scale":0,"unit":"mA"},False)},{"switch_1":False,"cur_current":0})
         ac=device_fixture("fixture-ac","Fixture AC","kt",{
             "switch":(1,"Boolean",{},True),
             "temp_set":(2,"Integer",{"unit":"℃","min":15,"max":31,"scale":0,"step":1},True),
@@ -137,7 +137,9 @@ async def main():
         register_tuya_quirks()
         listener.manager=manager
     async def connect(*args,**kwargs):
-        return {"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera}[args[0]]
+        connection={"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera}[args[0]]
+        connection.is_connected=True
+        return connection
     async def discovery_start(self):
         for did,ip in (("fixture-device","192.168.0.123"),("fixture-plug","192.168.0.124"),("fixture-ac","192.168.0.125"),("fixture-camera","192.168.0.126")):
             self.device_found({"gwId":did,"ip":ip,"version":"3.4" if did=="fixture-camera" else "3.3"})
@@ -230,6 +232,27 @@ async def main():
         assert read_count==2 and len(plug.calls)==initial_calls+3 and not manager.cloud_calls
         assert hass.states.get(switches[0]).state=="on"
         print("Missing ACK, late state, and dropped write: bounded fresh reads, no error popup or replay; truthful HA state",flush=True)
+        # Read-only datapoints not included in the first authenticated packet
+        # may arrive later. Learn them without reconnect or any DP write, and
+        # discard a mismatched raw type instead of manufacturing state.
+        session=runtime.sessions["fixture-plug"]
+        assert 2 not in session.mapping.decoders
+        plug.values["2"]=321
+        await session.poll();await hass.async_block_till_done()
+        assert session.mapping.decoders[2][0]=="cur_current"
+        assert session.device.status["cur_current"]==321
+        assert not any("2" in packet for packet in plug.calls)
+        plug.values["2"]="invalid"
+        # Cloud fallback is enabled in this fixture; the local observation
+        # must vanish and any allowed cloud value may remain.
+        await session.poll()
+        assert 2 not in session.mapping.decoders
+        assert session.device.status.get("cur_current")!=321
+        plug.values["2"]=456
+        session.status_updated({"2":456})
+        assert session.device.status["cur_current"]==456
+        print("Late authenticated read-only DP expands live mapping; type mismatch invalidates and later valid report recovers",flush=True)
+
 
         # Remote / local target absence: cloud-only fallback before sending a local batch.
         runtime=entry.runtime_data.manager.runtime
@@ -275,8 +298,8 @@ async def main():
         def source_listener(fn):
             source_callbacks.append(fn)
             return lambda:source_callbacks.remove(fn) if fn in source_callbacks else None
-        source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",data={"token_info":{"uid":"synthetic-account"},"user_code":"synthetic-code"},
-            state=SimpleNamespace(value="loaded"), runtime_data=SimpleNamespace(manager=manager),
+        source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",data={"token_info":{"uid":"synthetic-account","t":1,"expire_time":123456,"access_token":"synthetic-native","refresh_token":"synthetic-refresh"},"user_code":"synthetic-code","terminal_id":"synthetic-terminal","endpoint":"https://example.invalid"},
+            disabled_by=None,state=SimpleNamespace(value="loaded"), runtime_data=SimpleNamespace(manager=manager),
             async_on_state_change=source_listener)
         def onvif_entry(entry_id,host,password):
             return ConfigEntry(domain="onvif",entry_id=entry_id,title="Synthetic camera",data={"host":host,"port":835,"username":"admin","password":password},options={},source="user",unique_id=entry_id,version=1,minor_version=1,discovery_keys=MappingProxyType({}),subentries_data=None,state=ConfigEntryState.LOADED)
@@ -443,6 +466,89 @@ async def main():
             await asyncio.sleep(.5);await hass.async_block_till_done()
             assert borrowed.runtime_data.manager.runtime.manager.cloud_ready
             assert len(manager.listeners)==1
+            # Adopt the same existing login and disable native only after its
+            # session unloads, preserving the exact config entry/registries.
+            from custom_components.tuya_hybrid import account_ownership
+            owned_manager=Manager()
+            def initialize_owned(candidate):
+                register_tuya_quirks()
+                candidate.manager=owned_manager
+                owned_manager.add_device_listener(candidate)
+            native_changes=[]
+            real_update=hass.config_entries.async_update_entry
+            def native_update(candidate=None,**kwargs):
+                if candidate is None:candidate=kwargs.pop("entry")
+                if candidate is source:
+                    if "data" in kwargs:source.data=kwargs["data"]
+                    return True
+                return real_update(candidate,**kwargs)
+            async def native_disabled(eid,value):
+                assert eid==source.entry_id
+                if value is None:assert not owned_manager.listeners,"Hybrid must stop before native resumes"
+                source.disabled_by=value
+                source.state.value="loaded" if value is None else "not_loaded"
+                native_changes.append(value is not None)
+                for fn in list(source_callbacks):fn()
+                return True
+            before_ids={e.unique_id:e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id)}
+            binding=borrowed.runtime_data.manager.runtime.cache_binding
+            async def ownership(confirm=True):
+                f=await hass.config_entries.options.async_init(borrowed.entry_id)
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"account_ownership"})
+                assert f["step_id"] in ("take_ownership","return_ownership")
+                return await hass.config_entries.options.async_configure(f["flow_id"],{"confirm":confirm})
+            with patch.object(hass.config_entries,"async_set_disabled_by",side_effect=native_disabled),patch.object(hass.config_entries,"async_update_entry",side_effect=native_update),patch.object(coordinator.DeviceListener,"initialize",initialize_owned):
+                # A failed independent readiness verification rolls back.
+                with patch.object(account_ownership,"_verified",AsyncMock(return_value=False)):
+                    f=await ownership()
+                    assert f["step_id"]=="take_ownership" and f["errors"]["base"]=="ownership_failed"
+                    hass.config_entries.options.async_abort(f["flow_id"])
+                assert not source.disabled_by and borrowed.data.get("native_entry")==source.entry_id
+                assert native_changes==[True,False] and not owned_manager.listeners
+                f=await ownership(False)
+                assert f["errors"]["base"]=="ownership_confirm" and native_changes==[True,False]
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"confirm":True})
+                assert f["type"]=="create_entry" and source.disabled_by and not manager.listeners
+                assert "native_entry" not in borrowed.data and borrowed.data["shared_native_origin"]==source.entry_id
+                rt=borrowed.runtime_data.manager.runtime
+                assert rt.manager is owned_manager and rt.cache_binding==binding
+                assert rt.internal_camera("fixture-camera").password=="SyntheticSecurePass928"
+                assert {e.unique_id:e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id)}==before_ids
+                # Independent SDK rotation updates its own grant and the
+                # disabled native entry; no options reload or LAN disconnect.
+                rotated={**borrowed.data["token_info"],"t":2,"access_token":"synthetic-next","refresh_token":"synthetic-next-refresh"}
+                await asyncio.to_thread(coordinator._TokenListener(hass,borrowed).update_token,rotated)
+                await hass.async_block_till_done()
+                assert borrowed.data["token_info"]==rotated and source.data["token_info"]==rotated
+                assert borrowed.runtime_data.manager.runtime is rt
+                # Reauthentication updates the same entry, preserves ownership
+                # and rebinds neither the registry nor the account-local stores.
+                class SameAccountLogin(FakeLogin):
+                    def login_result(self,*args):
+                        ok,info=super().login_result(*args)
+                        return ok,{**info,"uid":"synthetic-account","t":3,"access_token":"synthetic-reauth","refresh_token":"synthetic-reauth-refresh"}
+                with patch.object(config_flow,"LoginControl",SameAccountLogin):
+                    authflow=await hass.config_entries.flow.async_init("tuya_hybrid",context={"source":"reauth","entry_id":borrowed.entry_id},data=dict(borrowed.data))
+                    assert authflow["step_id"]=="reauth_confirm"
+                    authflow=await hass.config_entries.flow.async_configure(authflow["flow_id"],{})
+                    assert authflow["step_id"]=="scan"
+                    authflow=await hass.config_entries.flow.async_configure(authflow["flow_id"],{})
+                    assert authflow["type"]=="abort" and authflow["reason"]=="reauth_successful"
+                await asyncio.sleep(.3);await hass.async_block_till_done()
+                rotated=dict(borrowed.data["token_info"])
+                assert rotated["access_token"]=="synthetic-reauth" and source.data["token_info"]==rotated
+                assert borrowed.data["shared_native_origin"]==source.entry_id and source.disabled_by
+                assert borrowed.runtime_data.manager.runtime.internal_camera("fixture-camera").password=="SyntheticSecurePass928"
+                # Return through the supported hand-back path before enabling
+                # native, so two SDK refreshers never run together.
+                f=await ownership()
+                assert f["type"]=="create_entry" and source.disabled_by is None and not owned_manager.listeners
+                assert borrowed.data=={"native_entry":source.entry_id}
+                assert source.data["token_info"]==rotated
+                assert native_changes==[True,False,True,False]
+                assert borrowed.runtime_data.manager.runtime.internal_camera("fixture-camera").password=="SyntheticSecurePass928"
+                assert {e.unique_id:e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id)}==before_ids
+            print("Shared login takeover/rollback/hand-back, independent refresh token sync, unchanged entity IDs and ONVIF credentials verified",flush=True)
             # Opt-out must erase old private cached keys, including any delayed save.
             f=await hass.config_entries.options.async_init(borrowed.entry_id)
             f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"general"})

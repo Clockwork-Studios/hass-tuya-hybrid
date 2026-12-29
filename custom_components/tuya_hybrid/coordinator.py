@@ -204,6 +204,19 @@ class _TokenListener(SharingTokenListener):
         @callback
         def async_update_entry() -> None:
             """Update config entry."""
+            from .account_ownership import CONF_SHARED_NATIVE_ORIGIN,same_account
+            if not same_account(self.entry.data,data):return
+            current=self.entry.data.get(CONF_TOKEN_INFO,{})
+            try:
+                if float(data[CONF_TOKEN_INFO]["t"])<float(current.get("t",0)):return
+            except (TypeError,ValueError):pass
             self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, CONF_TOKEN_INFO:data[CONF_TOKEN_INFO]})
+            # While Hybrid owns the SDK, keep the disabled native entry's grant
+            # current for a later explicit ownership hand-back. Never update a
+            # running native manager's credentials from a second manager.
+            origin=self.entry.data.get(CONF_SHARED_NATIVE_ORIGIN)
+            source=self.hass.config_entries.async_get_entry(origin) if origin else None
+            if source and source.domain=="tuya" and source.disabled_by is not None and source.state.value!="loaded" and same_account(source.data,self.entry.data):
+                self.hass.config_entries.async_update_entry(source,data={**source.data,CONF_TOKEN_INFO:data[CONF_TOKEN_INFO]})
 
         self.hass.add_job(async_update_entry)

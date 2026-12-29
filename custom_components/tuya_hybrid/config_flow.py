@@ -55,11 +55,15 @@ class TuyaConfigFlow(ConfigFlow, domain=DOMAIN):
             if account:
                 await self.async_set_unique_id("native:"+selected)
                 self._abort_if_unique_id_configured()
-                return self.async_create_entry(title="Tuya Hybrid ("+account.title+")",data={CONF_NATIVE_ENTRY:selected})
+                from .account_ownership import CONF_TAKEOVER_ON_SETUP
+                data={CONF_NATIVE_ENTRY:selected}
+                if user_input.get(CONF_TAKEOVER_ON_SETUP):data[CONF_TAKEOVER_ON_SETUP]=True
+                return self.async_create_entry(title="Tuya Hybrid ("+account.title+")",data=data)
             errors["base"]="native_unavailable"
         return self.async_show_form(step_id="existing_account",errors=errors,data_schema=probatio.Schema({
             probatio.Required(CONF_NATIVE_ENTRY):selector.SelectSelector(selector.SelectSelectorConfig(
-                options=[selector.SelectOptionDict(value=e.entry_id,label=e.title) for e in accounts]))
+                options=[selector.SelectOptionDict(value=e.entry_id,label=e.title) for e in accounts])),
+            probatio.Required("takeover_when_ready",default=False):bool
         }))
 
     async def async_step_new_account(self,user_input=None,legacy=False):
@@ -157,10 +161,22 @@ class TuyaConfigFlow(ConfigFlow, domain=DOMAIN):
         }
 
         if self.source == SOURCE_REAUTH:
-            return self.async_update_reload_and_abort(
-                self._get_reauth_entry(),
-                data=entry_data,
-            )
+            from .account_ownership import CONF_SHARED_NATIVE_ORIGIN,same_account
+            current=self._get_reauth_entry()
+            origin=current.data.get(CONF_SHARED_NATIVE_ORIGIN)
+            if current.data.get(CONF_NATIVE_ENTRY):
+                # Borrowed mode reauth belongs to native. Use ownership menu
+                # or reauthenticate native instead of creating two SDKs.
+                return self.async_abort(reason="reauth_native_owner")
+            if not same_account(current.data,entry_data):
+                return self.async_abort(reason="reauth_account_mismatch")
+            if origin:
+                from .account_ownership import AUTH_FIELDS
+                entry_data[CONF_SHARED_NATIVE_ORIGIN]=origin
+                native=self.hass.config_entries.async_get_entry(origin)
+                if native and native.domain=="tuya" and native.disabled_by is not None and same_account(native.data,entry_data):
+                    self.hass.config_entries.async_update_entry(native,data={**native.data,**{k:entry_data[k] for k in AUTH_FIELDS}})
+            return self.async_update_reload_and_abort(current,data=entry_data)
 
         return self.async_create_entry(
             title=info.get("username"),
@@ -171,6 +187,8 @@ class TuyaConfigFlow(ConfigFlow, domain=DOMAIN):
         self, entry_data: Mapping[str, Any]
     ) -> ConfigFlowResult:
         """Handle initiation of re-authentication with Tuya."""
+        if CONF_NATIVE_ENTRY in entry_data:
+            return self.async_abort(reason="reauth_native_owner")
         if CONF_USER_CODE in entry_data:
             self.__user_code = entry_data[CONF_USER_CODE]
             return await self.async_step_reauth_confirm()
@@ -248,7 +266,31 @@ class HybridOptionsFlow(OptionsFlow):
     """Account transport policy and per-device local endpoint overrides."""
 
     async def async_step_init(self,user_input=None):
-        return self.async_show_menu(step_id="init",menu_options=["general","device"])
+        from .account_ownership import CONF_SHARED_NATIVE_ORIGIN
+        menu=["general","device"]
+        if self.config_entry.data.get(CONF_NATIVE_ENTRY) or self.config_entry.data.get(CONF_SHARED_NATIVE_ORIGIN):
+            menu.append("account_ownership")
+        return self.async_show_menu(step_id="init",menu_options=menu)
+
+    async def async_step_account_ownership(self,user_input=None):
+        from .account_ownership import take_ownership,return_ownership
+        borrowing=bool(self.config_entry.data.get(CONF_NATIVE_ENTRY))
+        step="take_ownership" if borrowing else "return_ownership"
+        errors={}
+        if user_input is not None:
+            if not user_input.get("confirm"):
+                errors["base"]="ownership_confirm"
+            else:
+                success=await (take_ownership(self.hass,self.config_entry) if borrowing else return_ownership(self.hass,self.config_entry))
+                if success:return self.async_create_entry(title="",data=dict(self.config_entry.options))
+                errors["base"]="ownership_failed"
+        return self.async_show_form(step_id=step,errors=errors,data_schema=probatio.Schema({probatio.Required("confirm",default=False):bool}))
+
+    async def async_step_take_ownership(self,user_input=None):
+        return await self.async_step_account_ownership(user_input)
+
+    async def async_step_return_ownership(self,user_input=None):
+        return await self.async_step_account_ownership(user_input)
 
     async def async_step_general(self,user_input=None):
         options=self.config_entry.options

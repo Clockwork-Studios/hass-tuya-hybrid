@@ -109,8 +109,33 @@ class Session:
                 if outcome!=PasswordOutcome.UNKNOWN:
                     self.camera_reply=outcome
                     self.camera_reply_event.set()
-        self.raw.update(status)
+        # Keys can arrive only after a device reports a state transition.
+        # Normalize IDs, and expand/revalidate mappings using authenticated
+        # samples from this session, rather than requiring a reconnect.
+        status={str(k):v for k,v in status.items()}
+        if self.mapping:
+            previous=self.mapping
+            mapped=set(previous.decoders)|{b.dp for b in previous.bindings}
+            strategy=self.runtime.effective_strategy(self.device)
+            changed=False
+            for dp,value in status.items():
+                if not dp.isdigit() or (dp not in strategy and int(dp) not in strategy):continue
+                n=int(dp);old=self.raw.get(dp)
+                if dp not in self.raw or type(value) is not type(old) or (n not in mapped and value!=old):
+                    changed=True;break
+                if n in previous.decoders:
+                    try:previous.decoders[n][1](value)
+                    except (ValueError,TypeError,KeyError):changed=True;break
+            self.raw.update(status)
+            if changed:
+                self.mapping=self.compile_mapping(strategy)
+                lost={code for code,_ in previous.decoders.values()}-{code for code,_ in self.mapping.decoders.values()}
+                if lost:self.runtime.invalidate_local_fields(self.device,lost)
+        else:self.raw.update(status)
         return status
+
+    def compile_mapping(self,strategy):
+        return build_strategy_map(support_local=bool(strategy),local_strategy=strategy,raw_schemas=derive_raw_schemas(self.device,self.raw,strategy),functions=self.device.function,status_ranges=self.device.status_range)
 
     def status_updated(self,status):
         if isinstance(status,dict) and not self.closed:
@@ -142,8 +167,7 @@ class Session:
             status=await asyncio.wait_for(self.protocol.status_fresh(),8)
             if not isinstance(status,dict) or not status:raise ValueError("No local status")
             status=self.record_raw(status)
-            schemas=derive_raw_schemas(self.device,self.raw,strategy)
-            self.mapping=build_strategy_map(support_local=bool(strategy),local_strategy=strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
+            self.mapping=self.compile_mapping(strategy)
             if not self.mapping.bindings and not self.mapping.decoders:
                 raise ValueError("No verified strategy mapping")
             self.last_error=None
@@ -273,7 +297,7 @@ class Session:
                         self.onvif_rollback_verified=fresh.get("237",fresh.get(237)) is False
                     except Exception:pass
     async def close_protocol(self):
-        proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0
+        proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0;self.raw.clear()
         if proto:
             self.runtime.invalidate_local(self.device)
             try:await asyncio.wait_for(proto.close(),3)
@@ -487,6 +511,10 @@ class HybridRuntime:
     def invalidate_local(self,device):
         state=self.states.setdefault(device.id,HybridState())
         keys=state.invalidate("local");self.apply(device,keys)
+        if keys:self.notify(device.id,keys)
+    def invalidate_local_fields(self,device,codes):
+        state=self.states.setdefault(device.id,HybridState())
+        keys=state.invalidate("local",codes);self.apply(device,keys)
         if keys:self.notify(device.id,keys)
     def cloud_state_allowed(self,device):
         p=self.policy(device.id)

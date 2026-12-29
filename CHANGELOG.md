@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 (development)
+
+- Optional setup and options-based shared account takeover: stop native, reuse its current grant, verify independent cloud and previously verified LAN connections, roll back if unsuccessful.
+- Same-account QR reauth and token refresh preserve entity IDs, local settings and internal ONVIF credentials; sync disabled native grant and support explicit safe hand-back.
+- Learn newly reported, schema-valid authenticated datapoints while connected and invalidate mismatched local observation types.
+
 ## 0.1.6 (development)
 
 - Hybrid owns its ONVIF media connection directly; existing camera profiles can be adopted through a read-only authenticated image test. No separate ONVIF entity is required after adoption.

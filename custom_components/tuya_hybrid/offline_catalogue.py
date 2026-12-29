@@ -23,7 +23,10 @@ def account_binding(entry):
     uid=token.get("uid") if hasattr(token,"get") else None
     identity=str(uid) if isinstance(uid,(str,int)) and uid else data.get("user_code")
     if not isinstance(identity,str) or not identity:return None
-    return hashlib.sha256((entry.entry_id+":"+identity).encode()).hexdigest()
+    # An explicit same-account ownership transfer preserves the account
+    # namespace for LAN keys and the separate private ONVIF store.
+    slot=data.get("shared_native_origin") or entry.entry_id
+    return hashlib.sha256((slot+":"+identity).encode()).hexdigest()
 
 def cache_envelope(binding,devices):
     return {"account_binding":binding,"devices":devices}

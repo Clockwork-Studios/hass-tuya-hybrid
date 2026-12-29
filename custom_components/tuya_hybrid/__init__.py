@@ -24,6 +24,7 @@ from .const import (
 from .coordinator import DeviceListener, TuyaConfigEntry
 from .local_runtime import BorrowedManager, HybridManager, HybridRuntime, CONF_NATIVE_ENTRY
 from .offline_catalogue import CONF_OFFLINE_STARTUP,bound_catalogue,account_binding
+from .account_ownership import CONF_SHARED_NATIVE_ORIGIN,CONF_TAKEOVER_ON_SETUP,take_ownership,same_account
 from homeassistant.helpers.storage import Store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -43,6 +44,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     """Async setup hass config entry."""
     listener = DeviceListener(hass, entry)
     native_id=entry.data.get(CONF_NATIVE_ENTRY)
+    origin=entry.data.get(CONF_SHARED_NATIVE_ORIGIN)
+    shared_source=hass.config_entries.async_get_entry(origin) if origin else None
+    if not native_id and shared_source and shared_source.domain=="tuya" and shared_source.disabled_by is None and same_account(entry.data,shared_source.data):
+        native_id=origin
+
     standalone_offline=False
     auth_blocked=False
     offline_store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True)
@@ -62,6 +68,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
             listener.manager=BorrowedManager(None,source,cached)
         else:
             listener.manager=BorrowedManager(raw,source)
+            if origin==native_id and CONF_NATIVE_ENTRY not in entry.data:
+                hass.config_entries.async_update_entry(entry,data={CONF_NATIVE_ENTRY:native_id})
     else:
         try:
             await hass.async_add_executor_job(listener.initialize)
@@ -100,6 +108,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
                 # authenticated local target catalogue survives the reload.
                 hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
         entry.async_on_unload(source.async_on_state_change(source_changed))
+    if not native_id and shared_source:
+        @callback
+        def yield_to_native():
+            if shared_source.disabled_by is None and same_account(entry.data,shared_source.data) and not runtime.stopped:
+                hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+        entry.async_on_unload(shared_source.async_on_state_change(yield_to_native))
     # Token rotations update entry data; do not drop authenticated LAN
     # sessions just because the SDK refreshed an account token.
     last_options=dict(entry.options)
@@ -141,6 +155,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
             runtime.announced.add(device.id)
             local_verified(device)
     runtime.start_polling()
+    if native_id and entry.data.get(CONF_TAKEOVER_ON_SETUP):
+        async def initial_ownership():
+            # Never disable the source before initial Hybrid setup and at least
+            # one authenticated LAN device. If verification cannot complete
+            # leave native enabled; user can use the ownership menu later.
+            for _ in range(30):
+                if runtime.stopped:return
+                if entry.state.value=="loaded" and any(s.mapping for s in runtime.sessions.values()):
+                    break
+                await asyncio.sleep(1)
+            wanted=entry.data.get(CONF_TAKEOVER_ON_SETUP)
+            hass.config_entries.async_update_entry(entry,data={k:v for k,v in entry.data.items() if k!=CONF_TAKEOVER_ON_SETUP})
+            if wanted and entry.state.value=="loaded" and any(s.mapping for s in runtime.sessions.values()):
+                await take_ownership(hass,entry)
+        hass.async_create_background_task(initial_ownership(),"tuya_hybrid_initial_ownership")
+
 
     @callback
     def prune_old_registry(_now):

@@ -40,11 +40,16 @@
       },
       "existing_account": {
         "title": "Use existing Tuya account",
-        "description": "Link to an already configured native Tuya integration without copying its login credentials. The original integration stays enabled.",
+        "description": "Reuse the signed-in native Tuya account. Keep native active, or explicitly request takeover after Hybrid verifies a local device. Migrate native entity references before disabling; unmatched controls may become unavailable. You can also transfer ownership later in Hybrid options.",
         "data": {
-          "native_entry": "Existing Tuya account"
+          "native_entry": "Existing Tuya account",
+          "takeover_when_ready": "Disable native Tuya after Hybrid verifies its own connection"
         }
       }
+    },
+    "abort": {
+      "reauth_native_owner": "Native Tuya currently owns this login. Reauthenticate it or use Account ownership to transfer the login to Hybrid first.",
+      "reauth_account_mismatch": "The QR login is for a different Tuya account. Use the original account to retain existing devices."
     }
   },
   "device": {
@@ -1560,7 +1565,8 @@
         "title": "Hybrid Tuya settings",
         "menu_options": {
           "general": "Transport and cloud policy",
-          "device": "Configure local device endpoint"
+          "device": "Configure local device endpoint",
+          "account_ownership": "Account ownership / native Tuya"
         }
       },
       "general": {
@@ -1662,6 +1668,20 @@
       "secure_onvif_check_disabled": {
         "title": "Check camera ONVIF state",
         "description": "The provisioning attempt was not confirmed and we could not verify that the newly enabled ONVIF service was disabled again. Check it in the camera settings. Keep your saved password and do not blindly repeat a password change."
+      },
+      "take_ownership": {
+        "title": "Let Hybrid own the existing Tuya login",
+        "description": "Disable native Tuya after migrating its entity references. Hybrid uses the same existing grant, verifies its independent session and previous local connections, and attempts to restore native on failure. Unmatched native entities will become unavailable. No new QR scan is required.",
+        "data": {
+          "confirm": "Transfer login ownership and disable native Tuya"
+        }
+      },
+      "return_ownership": {
+        "title": "Return login ownership to native Tuya",
+        "description": "Stop Hybrid’s independent account session before handing the latest credentials to native Tuya. Hybrid will then borrow that session. Use this menu rather than manually enabling native while Hybrid owns the account.",
+        "data": {
+          "confirm": "Return the login to native Tuya"
+        }
       }
     },
     "error": {
@@ -1672,7 +1692,9 @@
       "invalid_password": "Choose a distinct strong password accepted by your camera.",
       "onvif_old_password": "The camera rejected the current password.",
       "onvif_rotate_failed": "The camera rejected the password change.",
-      "onvif_rotate_unknown": "The camera did not confirm the password change."
+      "onvif_rotate_unknown": "The camera did not confirm the password change.",
+      "ownership_confirm": "Confirm the account ownership change.",
+      "ownership_failed": "The ownership change could not be verified. Check the current integration states before trying again."
     }
   }
 }
