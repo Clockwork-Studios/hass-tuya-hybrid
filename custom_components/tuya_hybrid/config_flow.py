@@ -1,0 +1,306 @@
+"""Config flow for Tuya."""
+
+from collections.abc import Mapping
+from typing import Any, override
+
+import probatio
+from tuya_sharing import LoginControl
+
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.helpers import selector
+
+from .local_runtime import CONF_NATIVE_ENTRY, CONF_INCLUDE_CLOUD_ONLY, CONF_CLOUD_FALLBACK, CONF_CLOUD_VIDEO, CONF_DEVICE_OPTIONS, CONF_LOCAL_HOST, CONF_PROTOCOL, CONF_MODE, Target, ALLOWED_PROTOCOLS
+from .const import (
+    CONF_ENDPOINT,
+    CONF_TERMINAL_ID,
+    CONF_TOKEN_INFO,
+    CONF_USER_CODE,
+    DOMAIN,
+    TUYA_CLIENT_ID,
+    TUYA_RESPONSE_CODE,
+    TUYA_RESPONSE_MSG,
+    TUYA_RESPONSE_QR_CODE,
+    TUYA_RESPONSE_RESULT,
+    TUYA_RESPONSE_SUCCESS,
+    TUYA_SCHEMA,
+)
+
+
+class TuyaConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Tuya config flow."""
+
+    __user_code: str
+    __qr_code: str
+
+    def __init__(self) -> None:
+        """Initialize the config flow."""
+        self.__login_control = LoginControl()
+
+    @override
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose a loaded official account, or use the standalone QR flow."""
+        if user_input is None and self.hass.config_entries.async_entries("tuya"):
+            return self.async_show_menu(step_id="user",menu_options=["existing_account","new_account"])
+        return await self.async_step_new_account(user_input, legacy=True)
+
+    async def async_step_existing_account(self,user_input=None):
+        accounts=[e for e in self.hass.config_entries.async_entries("tuya") if e.state.value=="loaded"]
+        errors={}
+        if user_input is not None:
+            selected=user_input[CONF_NATIVE_ENTRY]
+            account=next((e for e in accounts if e.entry_id==selected),None)
+            if account:
+                await self.async_set_unique_id("native:"+selected)
+                self._abort_if_unique_id_configured()
+                return self.async_create_entry(title="Tuya Hybrid ("+account.title+")",data={CONF_NATIVE_ENTRY:selected})
+            errors["base"]="native_unavailable"
+        return self.async_show_form(step_id="existing_account",errors=errors,data_schema=probatio.Schema({
+            probatio.Required(CONF_NATIVE_ENTRY):selector.SelectSelector(selector.SelectSelectorConfig(
+                options=[selector.SelectOptionDict(value=e.entry_id,label=e.title) for e in accounts]))
+        }))
+
+    async def async_step_new_account(self,user_input=None,legacy=False):
+        errors = {}
+        placeholders = {}
+
+        if user_input is not None:
+            success, response = await self.__async_get_qr_code(
+                user_input[CONF_USER_CODE]
+            )
+            if success:
+                return await self.async_step_scan()
+
+            errors["base"] = "login_error"
+            placeholders = {
+                "msg": response.get(TUYA_RESPONSE_MSG, "Unknown error"),
+                "code": response.get(TUYA_RESPONSE_CODE, "0"),
+            }
+        else:
+            user_input = {}
+
+        return self.async_show_form(
+            step_id="user" if legacy else "new_account",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_USER_CODE, default=user_input.get(CONF_USER_CODE, "")
+                    ): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_scan(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Step scan."""
+        if user_input is None:
+            return self.async_show_form(
+                step_id="scan",
+                data_schema=probatio.Schema(
+                    {
+                        probatio.Optional("QR"): selector.QrCodeSelector(
+                            config=selector.QrCodeSelectorConfig(
+                                data=f"tuyaSmart--qrLogin?token={self.__qr_code}",
+                                scale=5,
+                                error_correction_level=selector.QrErrorCorrectionLevel.QUARTILE,
+                            )
+                        )
+                    }
+                ),
+            )
+
+        ret, info = await self.hass.async_add_executor_job(
+            self.__login_control.login_result,
+            self.__qr_code,
+            TUYA_CLIENT_ID,
+            self.__user_code,
+        )
+        if not ret:
+            # Try to get a new QR code on failure
+            await self.__async_get_qr_code(self.__user_code)
+            return self.async_show_form(
+                step_id="scan",
+                errors={"base": "login_error"},
+                data_schema=probatio.Schema(
+                    {
+                        probatio.Optional("QR"): selector.QrCodeSelector(
+                            config=selector.QrCodeSelectorConfig(
+                                data=f"tuyaSmart--qrLogin?token={self.__qr_code}",
+                                scale=5,
+                                error_correction_level=selector.QrErrorCorrectionLevel.QUARTILE,
+                            )
+                        )
+                    }
+                ),
+                description_placeholders={
+                    "msg": info.get(TUYA_RESPONSE_MSG, "Unknown error"),
+                    "code": info.get(TUYA_RESPONSE_CODE, 0),
+                },
+            )
+
+        entry_data = {
+            CONF_USER_CODE: self.__user_code,
+            CONF_TOKEN_INFO: {
+                "t": info["t"],
+                "uid": info["uid"],
+                "expire_time": info["expire_time"],
+                "access_token": info["access_token"],
+                "refresh_token": info["refresh_token"],
+            },
+            CONF_TERMINAL_ID: info[CONF_TERMINAL_ID],
+            CONF_ENDPOINT: info[CONF_ENDPOINT],
+        }
+
+        if self.source == SOURCE_REAUTH:
+            return self.async_update_reload_and_abort(
+                self._get_reauth_entry(),
+                data=entry_data,
+            )
+
+        return self.async_create_entry(
+            title=info.get("username"),
+            data=entry_data,
+        )
+
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Handle initiation of re-authentication with Tuya."""
+        if CONF_USER_CODE in entry_data:
+            self.__user_code = entry_data[CONF_USER_CODE]
+            return await self.async_step_reauth_confirm()
+
+        return await self.async_step_reauth_user_code()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm re-authentication with Tuya."""
+        # The QR code expires in minutes, while a reauth flow can sit untouched
+        # for days. Request the code when the user is ready to scan it.
+        if user_input is None:
+            return self.async_show_form(step_id="reauth_confirm")
+
+        success, _ = await self.__async_get_qr_code(self.__user_code)
+        if success:
+            return await self.async_step_scan()
+
+        return await self.async_step_reauth_user_code()
+
+    async def async_step_reauth_user_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Handle re-authentication with a Tuya."""
+        errors = {}
+        placeholders = {}
+
+        if user_input is not None:
+            success, response = await self.__async_get_qr_code(
+                user_input[CONF_USER_CODE]
+            )
+            if success:
+                return await self.async_step_scan()
+
+            errors["base"] = "login_error"
+            placeholders = {
+                "msg": response.get(TUYA_RESPONSE_MSG, "Unknown error"),
+                "code": response.get(TUYA_RESPONSE_CODE, "0"),
+            }
+        else:
+            user_input = {}
+
+        return self.async_show_form(
+            step_id="reauth_user_code",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(
+                        CONF_USER_CODE, default=user_input.get(CONF_USER_CODE, "")
+                    ): str,
+                }
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    @staticmethod
+    def async_get_options_flow(config_entry):
+        return HybridOptionsFlow()
+
+    async def __async_get_qr_code(self, user_code: str) -> tuple[bool, dict[str, Any]]:
+        """Get the QR code."""
+        response = await self.hass.async_add_executor_job(
+            self.__login_control.qr_code,
+            TUYA_CLIENT_ID,
+            TUYA_SCHEMA,
+            user_code,
+        )
+        if success := response.get(TUYA_RESPONSE_SUCCESS, False):
+            self.__user_code = user_code
+            self.__qr_code = response[TUYA_RESPONSE_RESULT][TUYA_RESPONSE_QR_CODE]
+        return success, response
+
+class HybridOptionsFlow(OptionsFlow):
+    """Account transport policy and per-device local endpoint overrides."""
+
+    async def async_step_init(self,user_input=None):
+        return self.async_show_menu(step_id="init",menu_options=["general","device"])
+
+    async def async_step_general(self,user_input=None):
+        options=self.config_entry.options
+        if user_input is not None:
+            return self.async_create_entry(title="",data={**options,**user_input})
+        return self.async_show_form(step_id="general",data_schema=probatio.Schema({
+            probatio.Required(CONF_INCLUDE_CLOUD_ONLY,default=options.get(CONF_INCLUDE_CLOUD_ONLY,False)):bool,
+            probatio.Required(CONF_CLOUD_FALLBACK,default=options.get(CONF_CLOUD_FALLBACK,True)):bool,
+            probatio.Required(CONF_CLOUD_VIDEO,default=options.get(CONF_CLOUD_VIDEO,False)):bool,
+        }))
+
+    async def async_step_device(self,user_input=None):
+        if user_input is not None:
+            self.device_id=user_input["device_id"]
+            return await self.async_step_local_endpoint()
+        runtime=getattr(self.config_entry,"runtime_data",None)
+        manager=getattr(runtime,"manager",None)
+        raw=getattr(manager,"raw",manager)
+        devices=getattr(raw,"device_map",{})
+        choices=[selector.SelectOptionDict(value=did,label=str(getattr(d,"name",did))) for did,d in devices.items()]
+        if choices:
+            choice=selector.SelectSelector(selector.SelectSelectorConfig(options=choices,mode=selector.SelectSelectorMode.DROPDOWN))
+        else:choice=str
+        return self.async_show_form(step_id="device",data_schema=probatio.Schema({probatio.Required("device_id"):choice}))
+
+    async def async_step_local_endpoint(self,user_input=None):
+        options=self.config_entry.options
+        device_options=dict(options.get(CONF_DEVICE_OPTIONS,{}))
+        existing=device_options.get(self.device_id,{})
+        errors={}
+        if user_input is not None:
+            host=user_input.get(CONF_LOCAL_HOST,"").strip()
+            protocol=user_input.get(CONF_PROTOCOL,"3.3")
+            mode=user_input.get(CONF_MODE,"local_first")
+            stream=user_input.get("local_stream","").strip()
+            from urllib.parse import urlsplit
+            try:
+                if host:Target(host,protocol)
+                if stream:
+                    u=urlsplit(stream)
+                    from .local_runtime import valid_host
+                    if u.scheme not in ("rtsp","rtsps") or not valid_host(u.hostname):
+                        raise ValueError("invalid private RTSP URL")
+                if mode not in ("local_first","local_only","cloud_only"):raise ValueError("Invalid mode")
+            except (ValueError,TypeError):
+                errors["base"]="invalid_local_endpoint"
+            else:
+                device_options[self.device_id]={CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,"local_stream":stream}
+                return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
+        defaults=user_input or existing
+        return self.async_show_form(step_id="local_endpoint",errors=errors,data_schema=probatio.Schema({
+            probatio.Optional(CONF_LOCAL_HOST,default=defaults.get(CONF_LOCAL_HOST,"")):str,
+            probatio.Required(CONF_PROTOCOL,default=defaults.get(CONF_PROTOCOL,"3.3")):selector.SelectSelector(selector.SelectSelectorConfig(options=sorted(ALLOWED_PROTOCOLS))),
+            probatio.Required(CONF_MODE,default=defaults.get(CONF_MODE,"local_first")):selector.SelectSelector(selector.SelectSelectorConfig(options=["local_first","local_only","cloud_only"])),
+            probatio.Optional("local_stream",default=defaults.get("local_stream","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+        }))

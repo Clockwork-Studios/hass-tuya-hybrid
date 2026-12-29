@@ -1,0 +1,157 @@
+"""Actual HA Core 2026.12.3 synthetic smoke; no credentials/network."""
+import asyncio
+import json
+import logging
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+from unittest.mock import patch
+from homeassistant.core import HomeAssistant
+from homeassistant import bootstrap,loader
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers import entity_registry as er
+from tuya_sharing import CustomerDevice,DeviceFunction,DeviceStatusRange
+from custom_components.tuya_hybrid import coordinator,local_runtime,config_flow
+from tuya_device_handlers.devices import register_tuya_quirks
+
+def synthetic_device():
+    types={"switch_led":("Boolean",{}),"bright_value":("Integer",{"min":10,"max":1000,"step":1,"scale":0})}
+    function={k:DeviceFunction(code=k,type=t,values=json.dumps(s)) for k,(t,s) in types.items()}
+    status_range={k:DeviceStatusRange(code=k,type=t,values=json.dumps(s)) for k,(t,s) in types.items()}
+    strategy={n:{"status_code":k,"value_convert":"default","config_item":{"statusFormat":json.dumps({k:""}),"valueType":t,"valueDesc":json.dumps(s),"enumMappingMap":{}}} for n,(k,(t,s)) in enumerate(types.items(),20)}
+    return CustomerDevice(id="fixture-device",name="Synthetic Tuya Light",product_id="fixture-product",product_name="Synthetic model",category="dd",online=True,local_key="1234567890123456",sub=False,support_local=True,local_strategy=strategy,function=function,status_range=status_range,status={"switch_led":False,"bright_value":500},uuid="fixture",icon="",ip="",asset_id="",set_up=False)
+
+def device_fixture(did,name,category,types,values):
+    function={k:DeviceFunction(code=k,type=t,values=json.dumps(r)) for k,(dp,t,r,w) in types.items() if w}
+    sr={k:DeviceStatusRange(code=k,type=t,values=json.dumps(r)) for k,(dp,t,r,w) in types.items()}
+    strategy={dp:{"status_code":k,"value_convert":"default","config_item":{"statusFormat":json.dumps({k:"$"}),"valueType":t,"valueDesc":json.dumps(r),"enumMappingMap":{}}} for k,(dp,t,r,w) in types.items()}
+    return CustomerDevice(id=did,name=name,product_id="synthetic-"+category,product_name="Synthetic model",category=category,online=True,local_key="1234567890123456",sub=False,support_local=True,local_strategy=strategy,function=function,status_range=sr,status=values,uuid=did,icon="",ip="",asset_id="",set_up=False)
+
+class Manager:
+    def __init__(self):
+        self.device_map={"fixture-device":synthetic_device()}
+        cloud=synthetic_device();cloud.id="cloud-fixture";cloud.name="Cloud-only test";cloud.support_local=False;cloud.local_key=None;cloud.local_strategy={}
+        self.device_map[cloud.id]=cloud
+        plug=device_fixture("fixture-plug","Fixture Plug","cz",{"switch_1":(1,"Boolean",{},True)},{"switch_1":False})
+        ac=device_fixture("fixture-ac","Fixture AC","kt",{
+            "switch":(1,"Boolean",{},True),
+            "temp_set":(2,"Integer",{"unit":"℃","min":15,"max":31,"scale":0,"step":1},True),
+            "temp_current":(3,"Integer",{"unit":"℃","min":-20,"max":100,"scale":0,"step":1},False),
+            "mode":(4,"Enum",{"range":["cold","wet","wind"]},True),
+            "windspeed":(5,"Enum",{"range":["1","3"]},True)
+        },{"switch":True,"temp_set":24,"temp_current":26,"mode":"cold","windspeed":"1"})
+        for device in (plug,ac):self.device_map[device.id]=device
+        self.mq=None;self.cloud_calls=[];self.listeners=set()
+    def refresh_mq(self):pass
+    def add_device_listener(self,listener):self.listeners.add(listener)
+    def remove_device_listener(self,listener):self.listeners.discard(listener)
+    def send_commands(self,did,commands):self.cloud_calls.append((did,commands));return None
+
+class FakeProtocol:
+    is_connected=True
+    def __init__(self,values=None):self.values=values or {"20":False,"21":500};self.calls=[]
+    def add_dps_to_request(self,ids):pass
+    async def status(self):return self.values.copy()
+    async def set_dps(self,values):self.calls.append(values.copy());self.values.update(values);return True
+    async def close(self):self.is_connected=False
+
+async def main():
+    hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
+    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"})
+    def initialize(listener):
+        register_tuya_quirks()
+        listener.manager=manager
+    async def connect(*args,**kwargs):
+        return {"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac}[args[0]]
+    async def discovery_start(self):
+        for did,ip in (("fixture-device","192.168.0.123"),("fixture-plug","192.168.0.124"),("fixture-ac","192.168.0.125")):
+            self.device_found({"gwId":did,"ip":ip,"version":"3.3"})
+    def discovery_close(self):pass
+    class FakeLogin:
+        def qr_code(self,*args):return {"success":True,"result":{"qrcode":"synthetic-test-qr"}}
+        def login_result(self,*args):return True,{"t":0,"uid":"synthetic-user","expire_time":123456,"access_token":"synthetic","refresh_token":"synthetic","terminal_id":"fixture-terminal","endpoint":"https://example.invalid","username":"Synthetic hybrid"}
+    with patch.object(config_flow,"LoginControl",FakeLogin),patch.object(coordinator.DeviceListener,"initialize",initialize),patch.object(local_runtime.pytuya,"connect",connect),patch.object(local_runtime.TuyaDiscovery,"start",discovery_start),patch.object(local_runtime.TuyaDiscovery,"close",discovery_close):
+        assert await bootstrap.async_from_config_dict({"homeassistant":{},"ffmpeg":{}},hass)
+        flow=await hass.config_entries.flow.async_init("tuya_hybrid",context={"source":"user"})
+        assert flow["step_id"]=="user"
+        flow=await hass.config_entries.flow.async_configure(flow["flow_id"],{"user_code":"synthetic-code"})
+        assert flow["step_id"]=="scan"
+        flow=await hass.config_entries.flow.async_configure(flow["flow_id"],{})
+        assert flow["type"]=="create_entry"
+        entry=flow["result"]
+        print("Native user-code and QR flow completed against synthetic login",flush=True)
+        await hass.async_block_till_done()
+        print("HA entry state:",entry.state,flush=True)
+        assert entry.state.value=="loaded"
+        registry=er.async_get(hass);entries=er.async_entries_for_config_entry(registry,entry.entry_id)
+        lights=[e.entity_id for e in entries if e.entity_id.startswith("light.")]
+        print("Synthetic native entities:",len(entries),lights,flush=True)
+        assert lights and not any("cloud-fixture" in e.unique_id for e in entries)
+        await hass.services.async_call("light","turn_on",{"entity_id":lights[0],"brightness":180},blocking=True)
+        await hass.async_block_till_done()
+        print("Local batch count:",len(proto.calls),"cloud calls:",len(manager.cloud_calls),flush=True)
+        assert len(proto.calls)==1 and proto.calls[0].get("20") is True and not manager.cloud_calls
+        assert hass.states.get(lights[0]).state=="on"
+        switches=[e.entity_id for e in entries if e.entity_id.startswith("switch.")]
+        climates=[e.entity_id for e in entries if e.entity_id.startswith("climate.")]
+        assert switches and climates
+        await hass.services.async_call("switch","turn_on",{"entity_id":switches[0]},blocking=True)
+        await hass.services.async_call("climate","set_temperature",{"entity_id":climates[0],"temperature":25},blocking=True)
+        await hass.async_block_till_done()
+        assert plug.calls==[{"1":True}] and ac.calls==[{"2":25}] and not manager.cloud_calls
+        assert hass.states.get(switches[0]).state=="on"
+        assert hass.states.get(climates[0]).attributes["temperature"]==25
+        assert hass.states.get(climates[0]).attributes["current_temperature"]==26
+        print("Native plug relay and AC setpoint/current temperature verified locally",flush=True)
+        # Remote / local target absence: cloud-only fallback before sending a local batch.
+        runtime=entry.runtime_data.manager.runtime
+        runtime.targets.clear()
+        result=await runtime.send(manager.device_map["fixture-device"],[{"code":"switch_led","value":False}])
+        assert result.transport=="cloud" and len(manager.cloud_calls)==1
+        print("Cloud fallback sent exactly once; SDK receipt:",result.delivery,flush=True)
+        flow=await hass.config_entries.options.async_init(entry.entry_id)
+        assert flow["step_id"]=="init"
+        flow=await hass.config_entries.options.async_configure(flow["flow_id"],{"next_step_id":"general"})
+        assert flow["step_id"]=="general"
+        print("Transport options menu and form verified",flush=True)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+        print("HA native entity / local-control / fallback / unload smoke passed",flush=True)
+        # A loaded native integration is represented by its actual SDK interface.
+        # No credentials are copied or added. Local entity writes must not mutate
+        # the original SDK's live status dictionary.
+        source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",
+            state=SimpleNamespace(value="loaded"), runtime_data=SimpleNamespace(manager=manager),
+            async_on_state_change=lambda fn: lambda:None)
+        get_entries=hass.config_entries.async_entries
+        get_entry=hass.config_entries.async_get_entry
+        def entries(domain=None,*args,**kwargs):
+            if domain=="tuya":return [source]
+            return get_entries(domain,*args,**kwargs)
+        def one_entry(entry_id):
+            return source if entry_id==source.entry_id else get_entry(entry_id)
+        proto.is_connected=True;proto.values={"20":False,"21":500};proto.calls.clear()
+        with patch.object(hass.config_entries,"async_entries",side_effect=entries),patch.object(hass.config_entries,"async_get_entry",side_effect=one_entry):
+            flow=await hass.config_entries.flow.async_init("tuya_hybrid",context={"source":"user"})
+            assert flow["type"]=="menu"
+            flow=await hass.config_entries.flow.async_configure(flow["flow_id"],{"next_step_id":"existing_account"})
+            assert flow["step_id"]=="existing_account"
+            flow=await hass.config_entries.flow.async_configure(flow["flow_id"],{"native_entry":source.entry_id})
+            assert flow["type"]=="create_entry"
+            borrowed=flow["result"]
+            await hass.async_block_till_done()
+            assert borrowed.state.value=="loaded"
+            assert dict(borrowed.data)=={"native_entry":source.entry_id}
+            own=borrowed.runtime_data.manager.device_map["fixture-device"]
+            original=manager.device_map["fixture-device"]
+            assert own is not original and own.status is not original.status
+            old=original.status.copy()
+            result=await borrowed.runtime_data.manager.runtime.send(own,[{"code":"switch_led","value":True}])
+            assert result.transport=="local" and original.status==old
+            assert len(manager.listeners)==1
+            assert await hass.config_entries.async_unload(borrowed.entry_id)
+            assert not manager.listeners
+            print("Borrowed account: QR-free setup, independent state, local write and detach verified",flush=True)
+        await hass.async_stop()
+if __name__=="__main__":
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(main())

@@ -1,0 +1,33 @@
+{
+  "after_dependencies": [
+    "tuya"
+  ],
+  "categories": [
+    "hubs_protocols.smart_home_hubs"
+  ],
+  "codeowners": [
+    "@Ene7478"
+  ],
+  "config_flow": true,
+  "connectivity": [
+    "local",
+    "cloud"
+  ],
+  "dependencies": [
+    "ffmpeg"
+  ],
+  "documentation": "https://github.com/Clockwork-Studios/hass-tuya-hybrid",
+  "domain": "tuya_hybrid",
+  "integration_type": "hub",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/Clockwork-Studios/hass-tuya-hybrid/issues",
+  "loggers": [
+    "tuya_sharing"
+  ],
+  "name": "Tuya Hybrid",
+  "requirements": [
+    "tuya-device-handlers==2026.12.2",
+    "tuya-device-sharing-sdk==0.2.15"
+  ],
+  "version": "0.1.0"
+}

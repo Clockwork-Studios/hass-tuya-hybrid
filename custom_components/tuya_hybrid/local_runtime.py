@@ -1,0 +1,341 @@
+"""Local transport lifecycle for the experimental native-based hybrid bridge."""
+from __future__ import annotations
+import asyncio
+from copy import deepcopy
+from dataclasses import dataclass,field
+from ipaddress import IPv4Address
+import json
+import logging
+import time
+from typing import Any
+from .wire.discovery import TuyaDiscovery
+from .wire import pytuya
+from .hybrid_transport import Command, Delivery, Mode, Policy, Receipt, Router
+from .hybrid_state import HybridState
+from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
+from .native_account_adapter import NativeCloudSender
+from .const import TUYA_HA_SIGNAL_UPDATE_ENTITY
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+_LOGGER=logging.getLogger(__name__)
+CONF_NATIVE_ENTRY="native_entry"
+CONF_INCLUDE_CLOUD_ONLY="include_cloud_only"
+CONF_CLOUD_FALLBACK="cloud_fallback"
+CONF_CLOUD_VIDEO="cloud_video"
+CONF_DEVICE_OPTIONS="device_options"
+CONF_LOCAL_HOST="host"
+CONF_PROTOCOL="protocol"
+CONF_MODE="transport_mode"
+ALLOWED_PROTOCOLS={"3.1","3.2","3.3","3.4","3.5"}
+
+
+def valid_host(host):
+    try:
+        a=IPv4Address(host)
+        return a.is_private and not (a.is_loopback or a.is_link_local or a.is_reserved or a.is_unspecified)
+    except (ValueError,TypeError):return False
+
+
+@dataclass(frozen=True)
+class Target:
+    host:str
+    protocol:str
+    def __post_init__(self):
+        if not valid_host(self.host) or self.protocol not in ALLOWED_PROTOCOLS:
+            raise ValueError("Invalid private LAN target")
+
+
+def derive_raw_schemas(device, observations):
+    """Only derive access/range where native strategy and a real raw value agree."""
+    result=[]
+    for raw_id,raw in observations.items():
+        try:dp=int(raw_id)
+        except (TypeError,ValueError):continue
+        strategy=device.local_strategy.get(dp,device.local_strategy.get(str(dp)))
+        if not isinstance(strategy,dict):continue
+        code=strategy.get("status_code");cfg=strategy.get("config_item") or {}
+        func=device.function.get(code);status=device.status_range.get(code)
+        meta=func or status
+        if meta is None:continue
+        mode="rw" if func and status else "wr" if func else "ro"
+        sem=type_name(get(meta,"type"))
+        if strategy.get("value_convert")=="default":
+            raw_type={bool:"bool",int:"value",str:"enum" if sem=="enum" else "string"}.get(type(raw))
+            if raw_type!=sem:continue
+            schema=bounded_object(get(meta,"values")) or {}
+        elif strategy.get("value_convert")=="dj_v2_color_alg" and sem=="json" and isinstance(raw,str):
+            raw_type="hsv_hex";schema=bounded_object(cfg.get("valueDesc")) or {}
+        elif strategy.get("value_convert")=="enum":
+            raw_type={bool:"bool",str:"enum"}.get(type(raw))
+            if not raw_type:continue
+            mapping=bounded_object(cfg.get("enumMappingMap")) or {}
+            if raw_type=="enum":schema={"range":[k for k in mapping if isinstance(k,str)]}
+            else:schema={}
+        else:continue
+        r=RawSchema(dp,raw_type,mode,schema)
+        if r.accepts(raw):result.append(r)
+    return result
+
+
+@dataclass
+class Session:
+    runtime:Any
+    device:Any
+    target:Target
+    protocol:Any=None
+    mapping:StrategyMap|None=None
+    raw:dict=field(default_factory=dict)
+    lock:asyncio.Lock=field(default_factory=asyncio.Lock)
+    last_read:float=0.0
+    closed:bool=False
+
+    def status_updated(self,status):
+        if isinstance(status,dict) and not self.closed:
+            self.raw.update(status)
+            if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
+
+    def disconnected(self,exc=None):
+        self.mapping=None
+        self.last_read=0
+        if not self.closed:self.runtime.invalidate_local(self.device)
+
+    def subdevice_state_updated(self,state):pass
+
+    async def ensure(self):
+        if self.closed:return False
+        if self.protocol is not None and self.protocol.is_connected and self.mapping:return True
+        await self.close_protocol()
+        key=getattr(self.device,"local_key",None)
+        if not isinstance(key,str) or len(key)!=16:return False
+        try:
+            self.protocol=await asyncio.wait_for(pytuya.connect(
+                self.target.host,self.device.id,key,float(self.target.protocol),False,listener=self),8)
+            self.protocol.add_dps_to_request([int(k) for k in self.device.local_strategy if str(k).isdigit()])
+            status=await asyncio.wait_for(self.protocol.status(),8)
+            if not isinstance(status,dict) or not status:raise ValueError("No local status")
+            self.raw.update(status)
+            schemas=derive_raw_schemas(self.device,self.raw)
+            self.mapping=build_strategy_map(support_local=bool(getattr(self.device,"support_local",False)),local_strategy=self.device.local_strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
+            if not self.mapping.bindings and not self.mapping.decoders:
+                raise ValueError("No verified strategy mapping")
+            self.last_read=time.monotonic()
+            self.runtime.observe_local(self.device,self.mapping.decode_status(status))
+            return True
+        except (Exception,):
+            await self.close_protocol()
+            return False
+
+    async def poll(self):
+        async with self.lock:
+            if not await self.ensure():return
+            try:
+                result=await asyncio.wait_for(self.protocol.status(),8)
+                if isinstance(result,dict):
+                    self.raw.update(result)
+                    self.last_read=time.monotonic()
+                    if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(result))
+                    else:await self.close_protocol()
+            except Exception:await self.close_protocol()
+
+    async def send(self,values):
+        async with self.lock:
+            # Router preflight selected bindings. A connection failure before
+            # calling set_dps is definitively NOT_SENT.
+            if not await self.ensure():return Receipt("local",Delivery.NOT_SENT,"Local connect failed before send")
+            if not self.mapping or any(dp not in {b.dp for b in self.mapping.bindings} for dp in values):
+                return Receipt("local",Delivery.NOT_SENT,"Local mapping changed")
+            current={b.dp:b for b in self.mapping.bindings}
+            if any(not current[dp].validate(v) for dp,v in values.items()):return Receipt("local",Delivery.REJECTED,"Local range changed")
+            try:
+                await asyncio.wait_for(self.protocol.set_dps({str(k):v for k,v in values.items()}),8)
+            except Exception:
+                await self.close_protocol()
+                return Receipt("local",Delivery.UNKNOWN,"Local delivery uncertain")
+            try:
+                status=await asyncio.wait_for(self.protocol.status(),8)
+                if isinstance(status,dict):
+                    self.raw.update(status);self.last_read=time.monotonic()
+                    if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
+                    if all(status.get(str(k),status.get(k))==v for k,v in values.items()):
+                        return Receipt("local",Delivery.CONFIRMED,"Local readback matches")
+            except Exception:pass
+            return Receipt("local",Delivery.UNKNOWN,"Local readback not confirmed")
+
+    async def close_protocol(self):
+        proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0
+        if proto:
+            self.runtime.invalidate_local(self.device)
+            try:await asyncio.wait_for(proto.close(),3)
+            except (Exception,asyncio.CancelledError):pass
+
+    async def close(self):
+        self.closed=True
+        async with self.lock:await self.close_protocol()
+
+
+class HybridRuntime:
+    def __init__(self,hass,entry,manager):
+        self.hass=hass;self.entry=entry;self.manager=manager
+        self.targets={};self.sessions={};self.states={};self.locks={}
+        self.discovery=None;self.poller=None;self.stopped=False
+        for device in manager.device_map.values():
+            self.ingest_cloud(device,dict(getattr(device,"status",{})),notify=False)
+        for did,cfg in entry.options.get(CONF_DEVICE_OPTIONS,{}).items():
+            try:self.targets[did]=Target(cfg[CONF_LOCAL_HOST],cfg[CONF_PROTOCOL])
+            except (KeyError,ValueError,TypeError):continue
+
+    def policy(self,did):
+        item=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
+        try:mode=Mode(item.get(CONF_MODE,"local_first"))
+        except ValueError:mode=Mode.LOCAL_FIRST
+        return Policy(mode,self.entry.options.get(CONF_CLOUD_FALLBACK,True),self.entry.options.get(CONF_INCLUDE_CLOUD_ONLY,False))
+
+    def local_capable(self,device):
+        key=getattr(device,"local_key",None)
+        return bool(getattr(device,"support_local",False) and not getattr(device,"sub",False) and isinstance(key,str) and len(key)==16)
+
+    def visible(self,device):
+        return self.policy(device.id).include(local_capable=self.local_capable(device),cloud_capable=True)
+
+    def notify(self,did,keys):
+        if not self.stopped:async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",keys,None)
+
+    def ingest_cloud(self,device,values,notify=True):
+        if self.stopped:return
+        state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
+        for code,value in values.items():state.observe("cloud",code,value,now)
+        self.apply(device,values.keys())
+        if notify:self.notify(device.id,list(values))
+
+    def observe_local(self,device,values):
+        if self.stopped:return
+        state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
+        for code,value in values.items():state.observe("local",code,value,now)
+        self.apply(device,values.keys())
+        self.notify(device.id,list(values))
+
+    def invalidate_local(self,device):
+        state=self.states.setdefault(device.id,HybridState())
+        keys=state.invalidate("local");self.apply(device,keys)
+        if keys:self.notify(device.id,keys)
+    def cloud_state_allowed(self,device):
+        p=self.policy(device.id)
+        return p.mode==Mode.CLOUD_ONLY or p.mode==Mode.LOCAL_FIRST and (p.cloud_fallback or (not self.local_capable(device) and p.include_cloud_only))
+    def apply(self,device,keys):
+        state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
+        policy=self.policy(device.id)
+        for code in keys:
+            obs=state.get(code,now,local_ttl=0 if policy.mode==Mode.CLOUD_ONLY else 60,cloud_allowed=self.cloud_state_allowed(device))
+            if obs:device.status[code]=obs.value
+            else:device.status.pop(code,None)
+
+    def available(self,device):
+        if self.stopped:return False
+        policy=self.policy(device.id);session=self.sessions.get(device.id)
+        local=bool(session and session.last_read and time.monotonic()-session.last_read<60)
+        cloud=bool(getattr(device,"online",False))
+        if policy.mode==Mode.LOCAL_ONLY:return local
+        if policy.mode==Mode.CLOUD_ONLY:return cloud
+        return local or (self.cloud_state_allowed(device) and cloud)
+
+    def discovered(self,packet):
+        if self.stopped or not isinstance(packet,dict):return
+        did=packet.get("gwId")
+        device=self.manager.device_map.get(did)
+        if not device or not self.local_capable(device):return
+        try:target=Target(packet.get("ip"),str(packet.get("version")))
+        except ValueError:return
+        if did in self.entry.options.get(CONF_DEVICE_OPTIONS,{}) and self.entry.options[CONF_DEVICE_OPTIONS][did].get(CONF_LOCAL_HOST):return
+        if self.targets.get(did)!=target:
+            self.targets[did]=target
+
+    async def start(self):
+        self.discovery=TuyaDiscovery(self.discovered)
+        try:await self.discovery.start()
+        except (OSError,RuntimeError):
+            self.discovery.close();self.discovery=None
+            _LOGGER.warning("Local Tuya passive discovery unavailable; manual hosts and cloud policy remain usable")
+        self.poller=self.hass.async_create_background_task(self.poll_loop(),"tuya_hybrid_poll")
+
+    async def session(self,device):
+        target=self.targets.get(device.id)
+        if not target or not self.local_capable(device) or self.policy(device.id).mode==Mode.CLOUD_ONLY:return None
+        current=self.sessions.get(device.id)
+        if current and current.target!=target:
+            await current.close();self.sessions.pop(device.id,None);current=None
+        if current is None:
+            current=Session(self,device,target);self.sessions[device.id]=current
+        return current
+
+    async def poll_loop(self):
+        while not self.stopped:
+            # Sequential bounded polls; no broad subnet scanning.
+            for did in tuple(self.targets):
+                if self.stopped:break
+                device=self.manager.device_map.get(did)
+                if device and self.visible(device):
+                    session=await self.session(device)
+                    if session:await session.poll()
+            await asyncio.sleep(20)
+
+    async def send(self,device,commands):
+        lock=self.locks.setdefault(device.id,asyncio.Lock())
+        async with lock:
+            policy=self.policy(device.id)
+            sess=await self.session(device)
+            if sess:
+                async with sess.lock:await sess.ensure()
+            async def local_send(values):
+                if not sess:return Receipt("local",Delivery.NOT_SENT,"No verified local target")
+                return await sess.send(values)
+            cloud=NativeCloudSender(device.id,self.manager.send_commands,self.hass.async_add_executor_job,lambda:bool(getattr(device,"online",False)))
+            router=Router(policy,sess.mapping.bindings if sess and sess.mapping else (),local_send,cloud,set(device.function))
+            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=self.local_capable(device),cloud_capable=bool(getattr(device,"online",False)))
+
+    async def close(self):
+        self.stopped=True
+        for did in self.states:
+            async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",None,None)
+        if self.discovery:self.discovery.close()
+        if self.poller:
+            self.poller.cancel()
+            try:await self.poller
+            except asyncio.CancelledError:pass
+        await asyncio.gather(*(s.close() for s in self.sessions.values()),return_exceptions=True)
+        self.sessions.clear()
+
+
+class BorrowedManager:
+    """An owned device snapshot over a live official account, without copied tokens."""
+    def __init__(self, raw, source):
+        self.raw=raw
+        self.source=source
+        self.device_map={did:deepcopy(device) for did,device in list(raw.device_map.items())}
+        self.mq=None
+    def refresh_mq(self):pass
+    def add_device_listener(self,listener):self.raw.add_device_listener(listener)
+    def remove_device_listener(self,listener):
+        try:self.raw.remove_device_listener(listener)
+        except KeyError:pass
+    def send_commands(self,did,commands):
+        if self.source.state.value!="loaded":raise RuntimeError("Native account is unavailable")
+        return self.raw.send_commands(did,commands)
+    def get_device_stream_allocate(self,did,stream_type):
+        if self.source.state.value!="loaded":return None
+        return self.raw.get_device_stream_allocate(did,stream_type)
+
+class HybridManager:
+    """Preserve native entity manager interface, filter cloud-only by policy."""
+    def __init__(self,manager,runtime):self.raw=manager;self.runtime=runtime
+    @property
+    def device_map(self):return {k:v for k,v in self.raw.device_map.items() if self.runtime.visible(v)}
+    def __getattr__(self,key):return getattr(self.raw,key)
+    def get_device_stream_allocate(self,did,stream_type):
+        # Only the native camera video path calls this, never implicit cloud
+        # allocation while discovery or DP control is running.
+        cfg=self.runtime.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
+        local=cfg.get("local_stream")
+        if local and self.runtime.policy(did).mode!=Mode.CLOUD_ONLY:return local
+        if not self.runtime.entry.options.get(CONF_CLOUD_VIDEO,False):return None
+        if self.runtime.policy(did).mode==Mode.LOCAL_ONLY:return None
+        return self.raw.get_device_stream_allocate(did,stream_type)

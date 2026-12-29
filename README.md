@@ -1,0 +1,21 @@
+# Tuya Hybrid
+
+Experimental community integration for Home Assistant by Clockwork Studios. Tuya Hybrid brings the familiar native Tuya device entities together with verified local Tuya transport, and optional cloud fallback.
+
+## Status
+
+Under development. This is **not** a replacement for a working installation yet. Local control is supported only where the device's authenticated local datapoints can be mapped to native commands. Unsupported conversions are never guessed; ambiguous writes are not automatically repeated.
+
+## Installation (when a beta release is available)
+
+Open Settings → Marketplace → Add from link, and add `Clockwork-Studios/hass-tuya-hybrid` as an integration. Restart Home Assistant, then add Tuya Hybrid in Settings → Devices & services. The integration has its own domain and will not overwrite native Tuya or LocalTuya.
+
+Select an existing native account (recommended for side-by-side testing) or sign in with Smart Life/Tuya Smart using its QR code. In the integration's options, configure whether to include cloud-only devices, permit fallback, permit cloud camera video, and manually specify private LAN endpoints when discovery is unavailable. Installing the integration does not enable ONVIF or change camera credentials.
+
+Avoid simultaneous independent local clients on devices that only accept one LAN connection. Keep the original integration installed until the migration has been tested against your devices and automations.
+
+## Acknowledgments and licensing
+
+Native entity descriptions and device semantics are adapted from [Home Assistant Core Tuya, 2026.12.3](https://github.com/home-assistant/core/tree/2026.12.3/homeassistant/components/tuya), Apache-2.0. The local protocol implementation is adapted from [xZetsubou/hass-localtuya](https://github.com/xZetsubou/hass-localtuya/tree/91f46771ea234ba1d39f7d1fd49f93fa8deadbe5), GPL-3.0. The combined distribution is GPL-3.0; the original licenses are retained alongside the integration.
+
+Not affiliated with or endorsed by Tuya or the Home Assistant project.
