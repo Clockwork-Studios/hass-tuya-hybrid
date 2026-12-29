@@ -5,7 +5,7 @@ import logging
 from tuya_sharing import Manager
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.typing import ConfigType
@@ -57,12 +57,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     listener.manager = manager
     if native_id:
         raw_manager.add_device_listener(listener)
-        async def source_changed(hass,source):
+        @callback
+        def source_changed():
             if source.state.value != "loaded":
-                await runtime.close()
                 raw_manager.remove_device_listener(listener)
-            else:
-                await hass.config_entries.async_reload(entry.entry_id)
+                if not runtime.stopped:
+                    hass.async_create_task(runtime.close())
+            elif runtime.stopped:
+                hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
         entry.async_on_unload(source.async_on_state_change(source_changed))
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     # Cleanup device registry
