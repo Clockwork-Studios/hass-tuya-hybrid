@@ -69,3 +69,26 @@ class NativeStrategy(unittest.IsolatedAsyncioTestCase):
   self.assertFalse(cache.observe("cloud","switch",False,90))
   self.assertIsNone(cache.get("switch",300))
 if __name__=="__main__":unittest.main()
+
+class FeederActions(unittest.TestCase):
+ def test_exact_feeder_action_has_write_only_binding_even_while_idle(self):
+  from types import SimpleNamespace
+  from copy import deepcopy
+  p=importlib.import_module("hybrid_fixture_core.local_profiles")
+  spec={3:strategy("manual_feed",t="Integer",values=p.FEED_SCHEMA)}
+  device=SimpleNamespace(product_id=p.FEEDER_PRODUCT,category="cwwsq",function={"manual_feed":meta("Integer",p.FEED_SCHEMA)})
+  for idle in ({"17":True},{"17":True,"3":0},{"17":True,"3":1}):
+   raw=p.feeder_action_schema(device,spec,idle)
+   self.assertEqual(raw.access,"wr")
+   m=s.build_strategy_map(support_local=True,local_strategy=spec,raw_schemas=[raw],functions=device.function,status_ranges=device.function)
+   self.assertEqual(m.bindings[0].raw(1),1)
+   self.assertEqual(m.bindings[0].raw(12),12)
+   self.assertEqual(m.decode_status({3:1}),{})
+   for bad in (0,13,True,1.5):
+    with self.assertRaises(ValueError):m.bindings[0].raw(bad)
+  for bad in ({},{"17":True,"3":"0"},{"17":True,"3":13}):
+   self.assertIsNone(p.feeder_action_schema(device,spec,bad))
+  tampered=deepcopy(spec);tampered[3]["config_item"]["valueDesc"]='{"min":1,"max":20,"step":1,"scale":0}'
+  self.assertIsNone(p.feeder_action_schema(device,tampered,{"17":True}))
+  device.product_id="different"
+  self.assertIsNone(p.feeder_action_schema(device,spec,{"17":True}))

@@ -14,7 +14,7 @@ from .hybrid_transport import Command, Delivery, Mode, Policy, Receipt, Router
 from .hybrid_state import HybridState
 from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
 from .native_account_adapter import NativeCloudSender
-from .local_profiles import explicit_profile
+from .local_profiles import explicit_profile, feeder_action_schema, FEEDER_PRODUCT
 from .internal_onvif import CameraCredentials,discover_stream
 from .offline_catalogue import CONF_OFFLINE_STARTUP, snapshot_device, cache_envelope, account_binding
 from .onvif_provision import supports_provisioning,encode_password_change,parse_password_response,PasswordOutcome
@@ -82,6 +82,10 @@ def derive_raw_schemas(device, observations, local_strategy=None):
         else:continue
         r=RawSchema(dp,raw_type,mode,schema)
         if r.accepts(raw):result.append(r)
+    action=feeder_action_schema(device,local_strategy,observations)
+    if action:
+        result=[r for r in result if r.dp!=action.dp]
+        result.append(action)
     return result
 
 
@@ -100,6 +104,8 @@ class Session:
     camera_reply:Any=None
     camera_reply_event:Any=None
     onvif_rollback_verified:bool|None=None
+    feed_event_count:int=0
+    last_feed_receipt:str|None=None
 
     def record_raw(self,status):
         if supports_provisioning(self.device):
@@ -140,6 +146,12 @@ class Session:
 
     def status_updated(self,status):
         if isinstance(status,dict) and not self.closed:
+            # A feeder action is acknowledged by a genuine state transition,
+            # not by an assumed persistent value for the write-only DP3.
+            if getattr(self.device,"product_id",None)==FEEDER_PRODUCT:
+                phase=status.get("4",status.get(4))
+                if phase in ("feeding","done") and phase!=self.raw.get("4"):
+                    self.feed_event_count+=1
             status=self.record_raw(status)
             if self.mapping:self.runtime.observe_local(self.device,self.mapping.decode_status(status))
 
@@ -202,6 +214,9 @@ class Session:
             current={b.dp:b for b in self.mapping.bindings}
             if any(not current[dp].validate(v) for dp,v in values.items()):return Receipt("local",Delivery.REJECTED,"Local range changed")
             before=dict(self.raw)
+            feed_action=3 in values and getattr(self.device,"product_id",None)==FEEDER_PRODUCT and current[3].code=="manual_feed"
+            before_feed_event=self.feed_event_count
+            if feed_action:self.last_feed_receipt="sent_unconfirmed"
             send_error=None
             try:
                 await asyncio.wait_for(self.protocol.set_dps({str(k):v for k,v in values.items()}),8)
@@ -228,7 +243,11 @@ class Session:
                             self.runtime.observe_local(self.device,self.mapping.decode_status(status))
                         all_match=all(status.get(str(k),status.get(k))==v for k,v in values.items())
                         observed_change=any(before.get(str(k),before.get(k))!=v for k,v in values.items())
-                        if all_match:
+                        if feed_action and (self.feed_event_count>before_feed_event or status.get("4") in ("feeding","done") and status.get("4")!=before.get("4")):
+                            self.last_feed_receipt="feeding_event"
+                            self.last_error=None
+                            return Receipt("local",Delivery.CONFIRMED,"Authenticated feeder state transition",readback_attempted=True)
+                        if all_match and not feed_action:
                             # A same-state match proves the displayed state,
                             # but a missing ACK doesn't prove command delivery.
                             self.last_error=None
@@ -238,6 +257,10 @@ class Session:
                 except Exception as exc:
                     self.last_error=send_error or type(exc).__name__
                     await self.close_protocol()
+            if feed_action and self.feed_event_count>before_feed_event:
+                self.last_feed_receipt="feeding_event"
+                self.last_error=None
+                return Receipt("local",Delivery.CONFIRMED,"Authenticated feeder state transition",readback_attempted=True)
             self.last_error=send_error or "ReadbackMismatch"
             return Receipt("local",Delivery.UNKNOWN,"Local delivery or fresh readback not confirmed",readback_attempted=True)
 

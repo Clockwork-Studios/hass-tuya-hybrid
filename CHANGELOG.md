@@ -1,3 +1,7 @@
+# 0.1.11
+
+- Fix the PF006HA feeder local manual-feed action (DP3) even when idle reads omit the command or return zero. Only the exact verified product/schema and authenticated local session qualify; no speculative readback or command replay. Track genuine feed-state transitions and expose redacted feeder transport diagnostics.
+
 # Changelog
 
 ## 0.1.10 (development)

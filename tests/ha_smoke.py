@@ -82,6 +82,19 @@ async def main():
     adapters=[{"name":"end0","enabled":True,"ipv4":[{"address":"192.168.12.2","network_prefix":22}]},{"name":"tailscale0","enabled":True,"ipv4":[{"address":"100.64.1.2","network_prefix":32}]}]
     assert discovery_endpoints(adapters)==[("192.168.12.2","192.168.15.255")]
     print("Active discovery packet and local broadcast boundaries verified",flush=True)
+    # PF006HA reports an action rather than a persistent feed setpoint at idle.
+    feeder=device_fixture("fixture-feeder","Synthetic Feeder","cwwsq",{
+        "manual_feed":(3,"Integer",{"min":1,"max":12,"step":1,"scale":0},True),
+        "light":(17,"Boolean",{},True),
+        "feed_state":(4,"Enum",{"range":["standby","feeding","done"]},False),
+    },{"light":True,"feed_state":"standby"})
+    feeder.product_id="u4tv6qzw8mvkmxrc"
+    raw=local_runtime.derive_raw_schemas(feeder,{"17":True,"4":"standby"})
+    mapping=local_runtime.build_strategy_map(support_local=True,local_strategy=feeder.local_strategy,raw_schemas=raw,functions=feeder.function,status_ranges=feeder.status_range)
+    assert next(b for b in mapping.bindings if b.code=="manual_feed").raw(1)==1
+    assert mapping.decode_status({"3":1})=={}
+    print("Exact feeder manual action remains locally writable without fabricating readback",flush=True)
+
     from custom_components.tuya_hybrid.wire.pytuya import MessageDispatcher,CMDType
     from custom_components.tuya_hybrid.wire.pytuya.const import TuyaMessage
     observed=[]
