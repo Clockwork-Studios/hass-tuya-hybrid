@@ -173,17 +173,26 @@ async def main():
         # Standalone QR account also starts from only persisted, verified LAN
         # identities when the network is down. The retry is background-only.
         from homeassistant.exceptions import ConfigEntryNotReady
-        def temporarily_offline(_listener):raise ConfigEntryNotReady("synthetic cloud unreachable")
+        recovery={"ready":False,"attempts":0}
+        def temporarily_offline(candidate):
+            recovery["attempts"]+=1
+            if not recovery["ready"]:raise ConfigEntryNotReady("synthetic cloud unreachable")
+            initialize(candidate)
+        from custom_components import tuya_hybrid as hybrid_component
         for p in (proto,plug,ac,camera):p.is_connected=True
-        with patch.object(coordinator.DeviceListener,"initialize",temporarily_offline):
+        with patch.object(coordinator.DeviceListener,"initialize",temporarily_offline),patch.object(hybrid_component,"CLOUD_RECONNECT_DELAY",0.6):
             assert await hass.config_entries.async_setup(entry.entry_id)
             await asyncio.sleep(.3);await hass.async_block_till_done()
             off=entry.runtime_data.manager.runtime
             assert not off.manager.cloud_ready and off.cloud_reconnect_error=="unreachable"
             assert off.available(off.manager.device_map["fixture-device"])
             assert (await off.send(off.manager.device_map["fixture-device"],[{"code":"switch_led","value":False}])).transport=="local"
+            recovery["ready"]=True
+            await asyncio.sleep(1.1);await hass.async_block_till_done()
+            assert recovery["attempts"]>=3 and entry.runtime_data.manager.runtime is not off
+            assert getattr(entry.runtime_data.manager.runtime.manager,"cloud_ready",True)
             assert await hass.config_entries.async_unload(entry.entry_id)
-            print("Standalone QR account offline restart and background retry lifecycle verified",flush=True)
+            print("Standalone QR account offline restart and background cloud recovery verified",flush=True)
         # A loaded native integration is represented by its actual SDK interface.
         # No credentials are copied or added. Local entity writes must not mutate
         # the original SDK's live status dictionary.

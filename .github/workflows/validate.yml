@@ -3,16 +3,50 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   hassfest:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: home-assistant/actions/hassfest@master
   marketplace:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: hacs/action@main
         with:
           category: integration
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - run: python -m unittest discover -s tests -p 'test_*.py'
+  native-ha-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test native Home Assistant 2026.12.3 without network or real devices
+        shell: bash
+        run: |
+          fixture="$(mktemp -d)"
+          docker run --rm --network none --read-only --tmpfs /tmp:rw,size=128m --memory 1536m --cpus 2 \
+            --entrypoint python \
+            -v "$fixture:/config:rw" \
+            -v "$GITHUB_WORKSPACE/custom_components/tuya_hybrid:/config/custom_components/tuya_hybrid:ro" \
+            -v "$GITHUB_WORKSPACE/tests:/tests:ro" \
+            -e PYTHONPATH=/config -e PYTHONDONTWRITEBYTECODE=1 \
+            ghcr.io/home-assistant/home-assistant:2026.12.3 /tests/ha_smoke.py
