@@ -62,3 +62,14 @@ deleted.
 Authenticated datapoints first reported after the initial local handshake
 now extend the live mapping; invalid raw types invalidate only affected local
 observations. No speculative writes or reconnect are needed to learn them.
+
+### Explicit offline LAN reservation (0.1.9)
+During migration an already configured local-capable device may be switched
+off, preventing initial LAN verification. In that device's local endpoint
+options, explicitly reserve it only if you know it belongs to this home. The
+reservation forces local-only control and exposes an unavailable entity until
+the correct device authenticates on the LAN; it does not enable cloud-only
+devices or manufacture state. Other account devices remain excluded. No
+unverified device keys are added to the offline catalogue. Reserved identities
+are kept in the registry across account-unavailable restarts, and normal
+authenticated discovery updates the existing entity when the device returns.

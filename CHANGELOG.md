@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.9 (development)
+
+- Explicit per-device offline LAN reservation for known local-capable devices during migration. Local-only and unavailable until actual authenticated discovery; never includes cloud-only devices or invents state.
+- Preserve reserved registry identities when offline, without persisting unverified device keys.
+
 ## 0.1.8 (development)
 
 - Continue explicitly confirmed account handover as a managed background transaction even if the browser request disconnects; repeated confirmation joins that task and cannot reverse direction.

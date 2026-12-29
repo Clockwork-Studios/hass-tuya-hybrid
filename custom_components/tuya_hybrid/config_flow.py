@@ -9,7 +9,7 @@ from tuya_sharing import LoginControl
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult, OptionsFlow
 from homeassistant.helpers import selector
 
-from .local_runtime import CONF_NATIVE_ENTRY, CONF_INCLUDE_CLOUD_ONLY, CONF_CLOUD_FALLBACK, CONF_CLOUD_VIDEO, CONF_DEVICE_OPTIONS, CONF_LOCAL_HOST, CONF_PROTOCOL, CONF_MODE, Target, ALLOWED_PROTOCOLS
+from .local_runtime import CONF_NATIVE_ENTRY, CONF_INCLUDE_CLOUD_ONLY, CONF_CLOUD_FALLBACK, CONF_CLOUD_VIDEO, CONF_DEVICE_OPTIONS, CONF_LOCAL_HOST, CONF_PROTOCOL, CONF_MODE, CONF_RESERVE_LOCAL, Target, ALLOWED_PROTOCOLS
 from .offline_catalogue import CONF_OFFLINE_STARTUP
 from .const import (
     CONF_ENDPOINT,
@@ -492,6 +492,8 @@ class HybridOptionsFlow(OptionsFlow):
             mode=user_input.get(CONF_MODE,"local_first")
             stream=user_input.get("local_stream","").strip()
             camera=user_input.get("local_camera_entity","").strip()
+            reserve=bool(user_input.get(CONF_RESERVE_LOCAL,False))
+            if reserve:mode="local_only"
             from urllib.parse import urlsplit
             try:
                 if host:Target(host,protocol)
@@ -508,8 +510,13 @@ class HybridOptionsFlow(OptionsFlow):
             except (ValueError,TypeError):
                 errors["base"]="invalid_local_endpoint"
             else:
-                device_options[self.device_id]={CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,"local_stream":stream,"local_camera_entity":camera}
-                return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
+                runtime=self.config_entry.runtime_data.manager.runtime
+                device=runtime.manager.device_map.get(self.device_id)
+                if reserve and (not device or not runtime.local_capable(device)):
+                    errors["base"]="reserve_local_unavailable"
+                else:
+                    device_options[self.device_id]={**existing,CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,CONF_RESERVE_LOCAL:reserve,"local_stream":stream,"local_camera_entity":camera}
+                    return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
         defaults=dict(user_input or existing)
         target=self.config_entry.runtime_data.manager.runtime.targets.get(self.device_id)
         if target and not defaults.get(CONF_LOCAL_HOST):
@@ -519,6 +526,7 @@ class HybridOptionsFlow(OptionsFlow):
             probatio.Optional(CONF_LOCAL_HOST,default=defaults.get(CONF_LOCAL_HOST,"")):str,
             probatio.Required(CONF_PROTOCOL,default=defaults.get(CONF_PROTOCOL,"3.3")):selector.SelectSelector(selector.SelectSelectorConfig(options=sorted(ALLOWED_PROTOCOLS))),
             probatio.Required(CONF_MODE,default=defaults.get(CONF_MODE,"local_first")):selector.SelectSelector(selector.SelectSelectorConfig(options=["local_first","local_only","cloud_only"])),
+            probatio.Optional(CONF_RESERVE_LOCAL,default=defaults.get(CONF_RESERVE_LOCAL,False)):bool,
             probatio.Optional("local_camera_entity",default=defaults.get("local_camera_entity","")):str,
             probatio.Optional("local_stream",default=defaults.get("local_stream","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
         }))

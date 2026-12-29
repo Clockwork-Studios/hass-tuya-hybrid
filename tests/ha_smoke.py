@@ -44,7 +44,8 @@ class Manager:
             "basic_private":(105,"Boolean",{},True),"motion_switch":(134,"Boolean",{},True)
         },{"basic_private":False,"motion_switch":True})
         camera.product_id="4ytpmbeshyoy9rkr";camera.support_local=False;camera.local_strategy={};camera.local_key=None
-        for device in (plug,ac,remote,camera):self.device_map[device.id]=device
+        reserved=device_fixture("fixture-reserve","Explicit offline LAN light","dd",{"switch_led":(20,"Boolean",{},True)},{"switch_led":False})
+        for device in (plug,ac,remote,camera,reserved):self.device_map[device.id]=device
         self.mq=None;self.cloud_calls=[];self.listeners=set()
     def refresh_mq(self):pass
     def add_device_listener(self,listener):self.listeners.add(listener)
@@ -132,12 +133,12 @@ async def main():
         else:raise AssertionError("foreign RTSP endpoint accepted")
     print("Internal ONVIF H264 profile selection, credential URL encoding, exact-host safeguards and client cleanup passed",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
-    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=CameraProtocol()
+    manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=CameraProtocol();reserved_proto=FakeProtocol({"20":False})
     def initialize(listener):
         register_tuya_quirks()
         listener.manager=manager
     async def connect(*args,**kwargs):
-        connection={"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera}[args[0]]
+        connection={"192.168.0.123":proto,"192.168.0.124":plug,"192.168.0.125":ac,"192.168.0.126":camera,"192.168.0.127":reserved_proto}[args[0]]
         connection.is_connected=True
         return connection
     async def discovery_start(self):
@@ -565,6 +566,35 @@ async def main():
                 assert borrowed.runtime_data.manager.runtime.internal_camera("fixture-camera").password=="SyntheticSecurePass928"
                 assert {e.unique_id:e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id)}==before_ids
             print("Shared login takeover/rollback/hand-back, independent refresh token sync, unchanged entity IDs and ONVIF credentials verified",flush=True)
+            # The explicit site-scoped reserve option creates an unavailable
+            # local-only identity without showing other account devices or
+            # routing commands to cloud. It recovers on authenticated discovery.
+            async def reserve_form(did):
+                f=await hass.config_entries.options.async_init(borrowed.entry_id)
+                f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"device"})
+                return await hass.config_entries.options.async_configure(f["flow_id"],{"device_id":did})
+            f=await reserve_form("cloud-fixture")
+            data={"host":"","protocol":"3.3","transport_mode":"local_first","reserve_local":True,"local_stream":"","local_camera_entity":""}
+            f=await hass.config_entries.options.async_configure(f["flow_id"],data)
+            assert f["errors"]["base"]=="reserve_local_unavailable"
+            hass.config_entries.options.async_abort(f["flow_id"])
+            f=await reserve_form("fixture-reserve")
+            f=await hass.config_entries.options.async_configure(f["flow_id"],data)
+            assert f["type"]=="create_entry"
+            await asyncio.sleep(.3);await hass.async_block_till_done()
+            rt=borrowed.runtime_data.manager.runtime
+            assert rt.reserved_local_ids()=={"fixture-reserve"} and not rt.verified_targets.get("fixture-reserve")
+            assert rt.policy("fixture-reserve").mode.value=="local_only" and not rt.available(rt.manager.device_map["fixture-reserve"])
+            assert "cloud-fixture" not in borrowed.runtime_data.manager.device_map and "fixture-remote" not in borrowed.runtime_data.manager.device_map
+            entity=next(e for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id) if "fixture-reserve" in e.unique_id)
+            assert hass.states.get(entity.entity_id).state=="unavailable"
+            assert (await rt.send(rt.manager.device_map["fixture-reserve"],[{"code":"switch_led","value":True}])).delivery.value=="not_sent"
+            assert not reserved_proto.calls
+            rt.discovered({"gwId":"fixture-reserve","ip":"192.168.0.127","version":"3.3"})
+            sess=await rt.session(rt.manager.device_map["fixture-reserve"]);await sess.poll();await hass.async_block_till_done()
+            assert "fixture-reserve" in rt.verified_targets and hass.states.get(entity.entity_id).state=="off"
+            assert not reserved_proto.calls
+            print("Explicit offline LAN reservation rejects cloud-only; truthful unavailable state and actual discovery preserve entity identity",flush=True)
             # Opt-out must erase old private cached keys, including any delayed save.
             f=await hass.config_entries.options.async_init(borrowed.entry_id)
             f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"general"})

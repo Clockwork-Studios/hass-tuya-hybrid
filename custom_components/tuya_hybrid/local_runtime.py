@@ -31,6 +31,7 @@ CONF_DEVICE_OPTIONS="device_options"
 CONF_LOCAL_HOST="host"
 CONF_PROTOCOL="protocol"
 CONF_MODE="transport_mode"
+CONF_RESERVE_LOCAL="reserve_local"
 ALLOWED_PROTOCOLS={"3.1","3.2","3.3","3.4","3.5"}
 COMMAND_SETTLE_DELAY=0.8
 
@@ -480,13 +481,21 @@ class HybridRuntime:
         entry=er.async_get(self.hass).async_get(source)
         return source if entry and entry.platform=="onvif" and source.startswith("camera.") else None
 
+    def reserved_local_ids(self):
+        """Explicitly selected offline LAN identities, never cloud-only."""
+        return {did for did,cfg in self.entry.options.get(CONF_DEVICE_OPTIONS,{}).items()
+                if cfg.get(CONF_RESERVE_LOCAL) is True and cfg.get(CONF_MODE)==Mode.LOCAL_ONLY}
+
+    def reserved_local(self,device):
+        return device.id in self.reserved_local_ids() and self.local_capable(device)
+
     def visible(self,device):
         if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and (self.internal_camera(device.id) or self.local_camera_entity(device.id)):
             return True
         # Cloud accounts can span multiple homes. A local-capable model is
         # not evidence that this instance has ever reached that physical device.
         policy=self.policy(device.id)
-        return policy.include(local_capable=device.id in self.verified_targets,cloud_capable=True) and (policy.mode!=Mode.CLOUD_ONLY or policy.include_cloud_only)
+        return self.reserved_local(device) or (policy.include(local_capable=device.id in self.verified_targets,cloud_capable=True) and (policy.mode!=Mode.CLOUD_ONLY or policy.include_cloud_only))
 
     def notify(self,did,keys):
         if not self.stopped:async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",keys,None)

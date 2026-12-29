@@ -244,7 +244,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
 @callback
 def prune_stale_registry(hass,entry,manager,runtime):
     """Remove only automatically registered, no-longer-visible Hybrid records."""
-    allowed=set(manager.device_map)
+    allowed=set(manager.device_map)|runtime.reserved_local_ids()
     if not allowed:return
     device_registry=dr.async_get(hass)
     registry=er.async_get(hass)
@@ -278,7 +278,7 @@ async def cleanup_device_registry(
         device_registry, entry.entry_id
     ):
         for item in device_entry.identifiers:
-            if item[0] == DOMAIN and parent_tuya_id(item[1]) not in getattr(device_manager,"raw",device_manager).device_map:
+            if item[0] == DOMAIN and parent_tuya_id(item[1]) not in getattr(device_manager,"raw",device_manager).device_map and parent_tuya_id(item[1]) not in device_manager.runtime.reserved_local_ids():
                 device_registry.async_remove_device(device_entry.id)
                 break
 
