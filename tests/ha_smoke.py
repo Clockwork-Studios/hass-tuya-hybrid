@@ -490,6 +490,22 @@ async def main():
                 native_changes.append(value is not None)
                 for fn in list(source_callbacks):fn()
                 return True
+            # Losing the browser request must not leave a half-completed
+            # account transfer; duplicate confirmation joins the same task.
+            gate=asyncio.Event()
+            async def simulate_ownership(*args):
+                await gate.wait()
+                return True
+            with patch.object(account_ownership,"take_ownership",AsyncMock(side_effect=simulate_ownership)) as operation:
+                a=asyncio.create_task(account_ownership.run_ownership_change(hass,borrowed,True))
+                await asyncio.sleep(.01);a.cancel()
+                try:await a
+                except asyncio.CancelledError:pass
+                assert not await account_ownership.run_ownership_change(hass,borrowed,False)
+                b=asyncio.create_task(account_ownership.run_ownership_change(hass,borrowed,True))
+                await asyncio.sleep(.01);gate.set()
+                assert await b and operation.await_count==1
+            print("Ownership survives disconnected UI and coalesces duplicate confirmation",flush=True)
             before_ids={e.unique_id:e.entity_id for e in er2.async_entries_for_config_entry(registry,borrowed.entry_id)}
             binding=borrowed.runtime_data.manager.runtime.cache_binding
             async def ownership(confirm=True):

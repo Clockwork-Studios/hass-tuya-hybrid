@@ -33,5 +33,5 @@
     "onvif-zeep-async>=4.3.0",
     "wsdiscovery>=2.1.2"
   ],
-  "version": "0.1.7"
+  "version": "0.1.8"
 }

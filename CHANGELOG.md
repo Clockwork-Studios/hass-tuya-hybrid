@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.8 (development)
+
+- Continue explicitly confirmed account handover as a managed background transaction even if the browser request disconnects; repeated confirmation joins that task and cannot reverse direction.
+- Permit verified shared-login takeover when native was already disabled, retaining its original disabled state on rollback.
+
 ## 0.1.7 (development)
 
 - Optional setup and options-based shared account takeover: stop native, reuse its current grant, verify independent cloud and previously verified LAN connections, roll back if unsuccessful.

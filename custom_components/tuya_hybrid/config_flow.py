@@ -273,24 +273,32 @@ class HybridOptionsFlow(OptionsFlow):
         return self.async_show_menu(step_id="init",menu_options=menu)
 
     async def async_step_account_ownership(self,user_input=None):
-        from .account_ownership import take_ownership,return_ownership
-        borrowing=bool(self.config_entry.data.get(CONF_NATIVE_ENTRY))
+        return await self._ownership_step(bool(self.config_entry.data.get(CONF_NATIVE_ENTRY)),user_input)
+
+    async def _ownership_step(self,borrowing,user_input=None):
+        from .account_ownership import run_ownership_change
         step="take_ownership" if borrowing else "return_ownership"
         errors={}
         if user_input is not None:
             if not user_input.get("confirm"):
                 errors["base"]="ownership_confirm"
             else:
-                success=await (take_ownership(self.hass,self.config_entry) if borrowing else return_ownership(self.hass,self.config_entry))
+                # Do not reverse direction if a previous request changed the
+                # account while the browser was still showing the old form.
+                actual=bool(self.config_entry.data.get(CONF_NATIVE_ENTRY))
+                running=self.hass.data.get("tuya_hybrid_ownership_transactions",{}).get(self.config_entry.entry_id)
+                if actual!=borrowing and not running:
+                    return await self.async_step_init()
+                success=await run_ownership_change(self.hass,self.config_entry,borrowing)
                 if success:return self.async_create_entry(title="",data=dict(self.config_entry.options))
                 errors["base"]="ownership_failed"
         return self.async_show_form(step_id=step,errors=errors,data_schema=probatio.Schema({probatio.Required("confirm",default=False):bool}))
 
     async def async_step_take_ownership(self,user_input=None):
-        return await self.async_step_account_ownership(user_input)
+        return await self._ownership_step(True,user_input)
 
     async def async_step_return_ownership(self,user_input=None):
-        return await self.async_step_account_ownership(user_input)
+        return await self._ownership_step(False,user_input)
 
     async def async_step_general(self,user_input=None):
         options=self.config_entry.options

@@ -51,8 +51,10 @@ async def take_ownership(hass,entry):
     """Stop native first; verify independent connection; roll back if needed."""
     native_id=entry.data.get(CONF_NATIVE_ENTRY)
     source=hass.config_entries.async_get_entry(native_id) if native_id else None
-    if source is None or source.domain!="tuya" or source.disabled_by is not None:
+    if source is None or source.domain!="tuya":
         return False
+    original_disabled=source.disabled_by
+    if original_disabled is not None and source.state.value=="loaded":return False
     try:original_auth=auth_data(source)
     except ValueError:return False
     previous=dict(entry.data)
@@ -60,7 +62,7 @@ async def take_ownership(hass,entry):
     expected=set(runtime.verified_targets) if runtime else set()
     try:
         # The native SDK must finish stopping BEFORE another SDK uses its grant.
-        if not await hass.config_entries.async_set_disabled_by(source.entry_id,ConfigEntryDisabler.USER):
+        if original_disabled is None and not await hass.config_entries.async_set_disabled_by(source.entry_id,ConfigEntryDisabler.USER):
             raise RuntimeError("Native unload failed")
         if source.state.value=="loaded" or source.disabled_by is None:
             raise RuntimeError("Native manager still loaded")
@@ -84,7 +86,7 @@ async def take_ownership(hass,entry):
             except Exception:
                 if entry.state==ConfigEntryState.LOADED:return False
             hass.config_entries.async_update_entry(entry,data=previous)
-        if source.disabled_by is not None:
+        if original_disabled is None and source.disabled_by is not None:
             await hass.config_entries.async_set_disabled_by(source.entry_id,None)
         await hass.config_entries.async_reload(entry.entry_id)
         return False
@@ -119,3 +121,24 @@ async def return_ownership(hass,entry):
         hass.config_entries.async_update_entry(entry,data=previous)
         await hass.config_entries.async_reload(entry.entry_id)
         return False
+
+async def run_ownership_change(hass,entry,borrow):
+    """Keep an explicitly confirmed transaction alive across a lost UI request.
+
+    A reconnected/repeated request joins the existing same-direction task;
+    a competing direction cannot run until that transaction finishes.
+    """
+    transactions=hass.data.setdefault("tuya_hybrid_ownership_transactions",{})
+    active=transactions.get(entry.entry_id)
+    if active and not active[1].done():
+        if active[0]!=borrow:return False
+        return await asyncio.shield(active[1])
+    operation=take_ownership(hass,entry) if borrow else return_ownership(hass,entry)
+    task=hass.async_create_background_task(operation,"tuya_hybrid_account_ownership")
+    transactions[entry.entry_id]=(borrow,task)
+    def completed(finished):
+        if transactions.get(entry.entry_id)==(borrow,finished):transactions.pop(entry.entry_id,None)
+        # Consume any exception if the calling HTTP client disconnected.
+        if not finished.cancelled():finished.exception()
+    task.add_done_callback(completed)
+    return await asyncio.shield(task)
