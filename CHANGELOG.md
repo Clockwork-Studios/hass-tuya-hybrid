@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 (development)
+
+- Handle authenticated Tuya 3.5 control acknowledgements with independent response sequence numbers without replaying writes.
+- Schedule local registry cleanup safely and preserve child devices and explicit user customisation.
+- Dispatch shared native account cloud events on the HA event loop.
+
 ## 0.1.1 (development)
 
 - Discover Tuya 3.5 devices via bounded local-network discovery broadcasts.

@@ -198,7 +198,7 @@ class HybridRuntime:
         self.discovery=None;self.poller=None;self.stopped=False;self.last_discovery=0
         self.verified_targets={};self.announced=set();self.on_local_verified=None
         self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets")
-        self.cleanup_task=None
+        self.cleanup_task=None;self.prune_removed=0;self.prune_completed=False;self.prune_protected=0
         for device in manager.device_map.values():
             self.ingest_cloud(device,dict(getattr(device,"status",{})),notify=False)
         for did,cfg in entry.options.get(CONF_DEVICE_OPTIONS,{}).items():
@@ -395,7 +395,8 @@ class HybridRuntime:
             async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",None,None)
         if self.discovery:self.discovery.close()
         if self.cleanup_task:
-            self.cleanup_task.cancel()
+            self.cleanup_task()
+            self.cleanup_task=None
         if self.poller:
             self.poller.cancel()
             try:await self.poller

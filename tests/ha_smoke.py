@@ -67,6 +67,19 @@ async def main():
     adapters=[{"name":"end0","enabled":True,"ipv4":[{"address":"192.168.12.2","network_prefix":22}]},{"name":"tailscale0","enabled":True,"ipv4":[{"address":"100.64.1.2","network_prefix":32}]}]
     assert discovery_endpoints(adapters)==[("192.168.12.2","192.168.15.255")]
     print("Active discovery packet and local broadcast boundaries verified",flush=True)
+    from custom_components.tuya_hybrid.wire.pytuya import MessageDispatcher,CMDType
+    from custom_components.tuya_hybrid.wire.pytuya.const import TuyaMessage
+    observed=[]
+    dispatcher=MessageDispatcher("synthetic",lambda msg,ack=False:observed.append((msg.cmd,ack)),3.5,b"1234567890123456")
+    dispatcher.set_logger(logging.getLogger("synthetic"),"synthetic")
+    task=asyncio.create_task(dispatcher.wait_for(dispatcher.CONTROL_ACK_SEQNO,CMDType.CONTROL_NEW,timeout=0.5))
+    await asyncio.sleep(0)
+    dispatcher._dispatch(TuyaMessage(31,CMDType.STATUS,0,b"{}",0,True))
+    assert not task.done()
+    dispatcher._dispatch(TuyaMessage(32,CMDType.CONTROL_NEW,0,b"",0,True))
+    assert (await task).seqno==32
+    assert observed==[(CMDType.STATUS,False),(CMDType.CONTROL_NEW,True)]
+    print("3.5 independent sequence control acknowledgement verified without request replay",flush=True)
     hass=HomeAssistant("/config");loader.async_setup(hass);hass.config.skip_pip=True
     manager=Manager();proto=FakeProtocol();plug=FakeProtocol({"1":False});ac=FakeProtocol({"1":True,"2":24,"3":26,"4":"cold","5":"1"});camera=FakeProtocol({"105":False,"134":True})
     def initialize(listener):
@@ -99,6 +112,15 @@ async def main():
         lights=[e.entity_id for e in entries if e.entity_id.startswith("light.")]
         print("Synthetic native entities:",len(entries),lights,flush=True)
         assert lights and not any("cloud-fixture" in e.unique_id or "fixture-remote" in e.unique_id for e in entries)
+        from homeassistant.helpers import device_registry as dr
+        from custom_components.tuya_hybrid import prune_stale_registry
+        dreg=dr.async_get(hass)
+        stale=dreg.async_get_or_create(config_entry_id=entry.entry_id,identifiers={("tuya_hybrid","fixture-remote")},name="Previously imported remote")
+        runtime=entry.runtime_data.manager.runtime
+        prune_stale_registry(hass,entry,entry.runtime_data.manager,runtime)
+        assert dreg.async_get(stale.id) is None and runtime.prune_removed==1
+        assert dreg.async_get_device_by_identifier(("tuya_hybrid","fixture-device"),entry.entry_id) is not None
+        print("Stale remote trial record pruned; verified local device preserved",flush=True)
         await hass.services.async_call("light","turn_on",{"entity_id":lights[0],"brightness":180},blocking=True)
         await hass.async_block_till_done()
         print("Local batch count:",len(proto.calls),"cloud calls:",len(manager.cloud_calls),flush=True)
@@ -163,6 +185,10 @@ async def main():
             result=await borrowed.runtime_data.manager.runtime.send(own,[{"code":"switch_led","value":True}])
             assert result.transport=="local" and original.status==old
             assert len(manager.listeners)==1
+            listener=next(iter(manager.listeners))
+            await asyncio.to_thread(listener.update_device,original,["switch_led"])
+            await hass.async_block_till_done()
+            assert own.status["switch_led"] is True and original.status==old
             runtime=borrowed.runtime_data.manager.runtime
             assert "fixture-remote" not in borrowed.runtime_data.manager.device_map
             assert "fixture-camera" not in borrowed.runtime_data.manager.device_map

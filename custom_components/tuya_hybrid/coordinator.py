@@ -112,6 +112,7 @@ class DeviceListener(SharingDeviceListener):
             owned=self.manager.raw.device_map.get(device.id)
             if owned is None:return
             online=bool(device.online)
+            @callback
             def apply():
                 owned.online=online
                 self.manager.runtime.ingest_cloud(owned,snapshot)

@@ -265,6 +265,7 @@ class MessageDispatcher(ContextualLogger):
     RESET_SEQNO = -101
     SESS_KEY_SEQNO = -102
     SUB_DEVICE_QUERY_SEQNO = -103
+    CONTROL_ACK_SEQNO = -104
 
     def __init__(self, dev_id, callback_status_update, protocol_version, local_key):
         """Initialize a new MessageBuffer."""
@@ -390,6 +391,13 @@ class MessageDispatcher(ContextualLogger):
             else:
                 self.debug("Got status update")
                 self.callback_status_update(msg)
+        elif msg.cmd == CMDType.CONTROL_NEW and self.version>=3.5:
+            # Some 3.5 devices send STATUS(req+1), then CONTROL_NEW
+            # ACK(req+2). They use a device-global sequence counter, not
+            # an echoed request number. One serialized control per session.
+            if msg.crc_good:
+                self._release_listener(self.CONTROL_ACK_SEQNO,msg)
+            self.callback_status_update(msg,ack=True)
         elif msg.cmd == CMDType.LAN_EXT_STREAM:
             self._release_listener(self.SUB_DEVICE_QUERY_SEQNO, msg)
             if msg.payload:
@@ -597,7 +605,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
                 else:
                     status = self.dps_cache.get("parent", {})
 
-                listener.status_updated(status)
+                listener.status_updated(dict(dps_payload) if dps_payload else {})
 
         return MessageDispatcher(self.id, _status_update, self.version, self.local_key)
 
@@ -781,6 +789,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             seqno = MessageDispatcher.RESET_SEQNO
         elif payload.cmd == CMDType.LAN_EXT_STREAM:
             seqno = MessageDispatcher.SUB_DEVICE_QUERY_SEQNO
+        elif self.version>=3.5 and command==CMDType.CONTROL and payload.cmd==CMDType.CONTROL_NEW:
+            seqno = MessageDispatcher.CONTROL_ACK_SEQNO
 
         enc_payload = self._encode_message(payload)
 
@@ -793,7 +803,9 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             self.debug("Wait was aborted for seqno %d", seqno)
             return None
 
-        # TODO: Verify stuff, e.g. CRC sequence number?
+        # A failed control acknowledgement must never be considered success.
+        if command in (CMDType.CONTROL,CMDType.CONTROL_NEW) and (not msg.crc_good or msg.retcode not in (None,0)):
+            raise RuntimeError("Invalid or rejected local control acknowledgement")
         if (
             real_cmd in [CMDType.HEART_BEAT, CMDType.CONTROL, CMDType.CONTROL_NEW]
             and len(msg.payload) == 0

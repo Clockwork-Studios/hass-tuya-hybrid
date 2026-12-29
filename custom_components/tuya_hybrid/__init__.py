@@ -101,28 +101,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
             local_verified(device)
     runtime.start_polling()
 
-    async def prune_old_registry():
+    @callback
+    def prune_old_registry(_now):
         # Upgrade from the old local-capable filter: give discovery a fair
         # window to preserve known local entities, then clean only this entry.
-        import asyncio
-        await asyncio.sleep(40)
+        runtime.cleanup_task=None
         if runtime.stopped:return
         allowed=set(manager.device_map)
-        registry=er.async_get(hass)
-        for device_entry in dr.async_entries_for_config_entry(device_registry,entry.entry_id):
-            ids={parent_tuya_id(did) for domain,did in device_entry.identifiers if domain==DOMAIN}
-            if not ids or ids&allowed:continue
-            # Remove Hybrid's auto-created stale entity records only. Never
-            # touch another account, native Tuya, LocalTuya or ONVIF.
-            owned=[entity for entity in er.async_entries_for_device(registry,device_entry.id,include_disabled_entities=True) if entity.config_entry_id==entry.entry_id]
-            if device_entry.name_by_user or device_entry.area_id or any(e.name or e.area_id or e.labels or e.aliases for e in owned):
-                # Preserve explicit user customisation rather than silently
-                # deleting it on a change to visibility policy.
-                continue
-            for entity in owned:registry.async_remove(entity.entity_id)
-            if device_entry.config_entries=={entry.entry_id}:
-                device_registry.async_remove_device(device_entry.id)
-    runtime.cleanup_task=hass.async_create_background_task(prune_old_registry(),"tuya_hybrid_prune_old_registry")
+        if not allowed:
+            # Never clean existing identities during a network-wide outage.
+            from homeassistant.helpers.event import async_call_later
+            runtime.cleanup_task=async_call_later(hass,45,prune_old_registry)
+            return
+        prune_stale_registry(hass,entry,manager,runtime)
+    from homeassistant.helpers.event import async_call_later
+    runtime.cleanup_task=async_call_later(hass,45,prune_old_registry)
 
     # If the device does not register any entities,
     # the device does not need to subscribe
@@ -140,6 +133,31 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_mq)
     )
 
+
+
+@callback
+def prune_stale_registry(hass,entry,manager,runtime):
+    """Remove only automatically registered, no-longer-visible Hybrid records."""
+    allowed=set(manager.device_map)
+    if not allowed:return
+    device_registry=dr.async_get(hass)
+    registry=er.async_get(hass)
+    for device_entry in list(dr.async_entries_for_config_entry(device_registry,entry.entry_id)):
+        ids={parent_tuya_id(did) for domain,did in device_entry.identifiers if domain==DOMAIN}
+        if not ids or ids&allowed:continue
+        # Remove Hybrid's auto-created stale entity records only. Never
+        # touch another account, native Tuya, LocalTuya or ONVIF.
+        owned=[entity for entity in er.async_entries_for_device(registry,device_entry.id,include_disabled_entities=True) if entity.config_entry_id==entry.entry_id]
+        if device_entry.name_by_user or device_entry.area_id or any(e.name or e.area_id or e.labels or e.aliases for e in owned):
+            # Preserve explicit user customisation rather than silently
+            # deleting it on a change to visibility policy.
+            runtime.prune_protected+=1
+            continue
+        if device_entry.config_entry_id!=entry.entry_id:continue
+        for entity in owned:registry.async_remove(entity.entity_id)
+        device_registry.async_remove_device(device_entry.id)
+        runtime.prune_removed+=1
+    runtime.prune_completed=True
 
 def parent_tuya_id(device_id):
     return re.sub(r"_channel_\d+$","",device_id)
@@ -169,6 +187,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> Non
         await hass.async_add_executor_job(manager.mq.stop)
     manager.remove_device_listener(listener)
 
+
+async def async_remove_config_entry_device(hass,entry,device_entry):
+    """Allow removal of a no-longer-visible trial device, never a native one."""
+    if device_entry.config_entry_id!=entry.entry_id:return False
+    ids={parent_tuya_id(did) for domain,did in device_entry.identifiers if domain==DOMAIN}
+    manager=entry.runtime_data.manager
+    return bool(ids and ids.isdisjoint(manager.device_map))
 
 async def _async_reload(hass,entry):
     await hass.config_entries.async_reload(entry.entry_id)
