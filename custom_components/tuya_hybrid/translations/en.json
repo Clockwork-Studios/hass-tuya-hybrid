@@ -1584,7 +1584,8 @@
           "host": "Known private IPv4 address",
           "protocol": "Tuya protocol",
           "transport_mode": "Transport policy",
-          "local_stream": "Optional local RTSP URL (sensitive)"
+          "local_stream": "Optional local RTSP URL (sensitive)",
+          "local_camera_entity": "Existing local ONVIF camera entity (optional)"
         }
       }
     },

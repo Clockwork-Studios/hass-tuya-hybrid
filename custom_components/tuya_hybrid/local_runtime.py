@@ -88,6 +88,7 @@ class Session:
     lock:asyncio.Lock=field(default_factory=asyncio.Lock)
     last_read:float=0.0
     closed:bool=False
+    last_error:str|None=None
 
     def status_updated(self,status):
         if isinstance(status,dict) and not self.closed:
@@ -106,7 +107,7 @@ class Session:
         if self.protocol is not None and self.protocol.is_connected and self.mapping:return True
         await self.close_protocol()
         key=getattr(self.device,"local_key",None)
-        if not isinstance(key,str) or len(key)!=16:return False
+        if not isinstance(key,str) or len(key)!=16:self.last_error="missing_key";return False
         try:
             self.protocol=await asyncio.wait_for(pytuya.connect(
                 self.target.host,self.device.id,key,float(self.target.protocol),False,listener=self),8)
@@ -118,10 +119,12 @@ class Session:
             self.mapping=build_strategy_map(support_local=bool(getattr(self.device,"support_local",False)),local_strategy=self.device.local_strategy,raw_schemas=schemas,functions=self.device.function,status_ranges=self.device.status_range)
             if not self.mapping.bindings and not self.mapping.decoders:
                 raise ValueError("No verified strategy mapping")
+            self.last_error=None
             self.last_read=time.monotonic()
             self.runtime.observe_local(self.device,self.mapping.decode_status(status))
             return True
-        except (Exception,):
+        except Exception as exc:
+            self.last_error=type(exc).__name__
             await self.close_protocol()
             return False
 
@@ -194,7 +197,17 @@ class HybridRuntime:
         key=getattr(device,"local_key",None)
         return bool(getattr(device,"support_local",False) and not getattr(device,"sub",False) and isinstance(key,str) and len(key)==16)
 
+    def local_camera_entity(self,did):
+        cfg=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
+        source=cfg.get("local_camera_entity")
+        if not source or self.policy(did).mode==Mode.CLOUD_ONLY:return None
+        from homeassistant.helpers import entity_registry as er
+        entry=er.async_get(self.hass).async_get(source)
+        return source if entry and entry.platform=="onvif" and source.startswith("camera.") else None
+
     def visible(self,device):
+        if getattr(device,"category",None) in ("sp","dghsxj","cdsxj") and self.local_camera_entity(device.id):
+            return True
         return self.policy(device.id).include(local_capable=self.local_capable(device),cloud_capable=True)
 
     def notify(self,did,keys):

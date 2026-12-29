@@ -15,6 +15,7 @@ from homeassistant.components.camera import (
     Camera as CameraEntity,
     CameraEntityDescription,
     CameraEntityFeature,
+    async_get_stream_source,
 )
 from homeassistant.components.stream import Stream
 from homeassistant.core import HomeAssistant, callback
@@ -128,9 +129,25 @@ class TuyaCameraEntity(TuyaEntity, CameraEntity):
             stream.update_source(source)
             return stream
 
+    @property
+    @override
+    def available(self):
+        if hasattr(self.device_manager,"runtime"):
+            source=self.device_manager.runtime.local_camera_entity(self.device.id)
+            if source:
+                state=self.hass.states.get(source)
+                return bool(state and state.state not in ("unknown","unavailable"))
+        return super().available
+
     @override
     async def stream_source(self) -> str | None:
         """Return the source of the stream."""
+        if hasattr(self.device_manager,"runtime"):
+            source=self.device_manager.runtime.local_camera_entity(self.device.id)
+            if source:
+                # Use the explicitly selected existing ONVIF stream; no camera
+                # passwords copied, no cloud allocation, and no recursive links.
+                return await async_get_stream_source(self.hass,source)
         return await self.hass.async_add_executor_job(
             self.device_manager.get_device_stream_allocate,
             self.device.id,

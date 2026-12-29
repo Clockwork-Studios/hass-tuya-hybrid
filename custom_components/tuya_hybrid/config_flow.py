@@ -283,6 +283,7 @@ class HybridOptionsFlow(OptionsFlow):
             protocol=user_input.get(CONF_PROTOCOL,"3.3")
             mode=user_input.get(CONF_MODE,"local_first")
             stream=user_input.get("local_stream","").strip()
+            camera=user_input.get("local_camera_entity","").strip()
             from urllib.parse import urlsplit
             try:
                 if host:Target(host,protocol)
@@ -291,16 +292,21 @@ class HybridOptionsFlow(OptionsFlow):
                     from .local_runtime import valid_host
                     if u.scheme not in ("rtsp","rtsps") or not valid_host(u.hostname):
                         raise ValueError("invalid private RTSP URL")
+                if camera:
+                    from homeassistant.helpers import entity_registry as er
+                    e=er.async_get(self.hass).async_get(camera)
+                    if e is None or e.platform!="onvif" or not camera.startswith("camera."):raise ValueError("Not an ONVIF camera")
                 if mode not in ("local_first","local_only","cloud_only"):raise ValueError("Invalid mode")
             except (ValueError,TypeError):
                 errors["base"]="invalid_local_endpoint"
             else:
-                device_options[self.device_id]={CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,"local_stream":stream}
+                device_options[self.device_id]={CONF_LOCAL_HOST:host,CONF_PROTOCOL:protocol,CONF_MODE:mode,"local_stream":stream,"local_camera_entity":camera}
                 return self.async_create_entry(title="",data={**options,CONF_DEVICE_OPTIONS:device_options})
         defaults=user_input or existing
         return self.async_show_form(step_id="local_endpoint",errors=errors,data_schema=probatio.Schema({
             probatio.Optional(CONF_LOCAL_HOST,default=defaults.get(CONF_LOCAL_HOST,"")):str,
             probatio.Required(CONF_PROTOCOL,default=defaults.get(CONF_PROTOCOL,"3.3")):selector.SelectSelector(selector.SelectSelectorConfig(options=sorted(ALLOWED_PROTOCOLS))),
             probatio.Required(CONF_MODE,default=defaults.get(CONF_MODE,"local_first")):selector.SelectSelector(selector.SelectSelectorConfig(options=["local_first","local_only","cloud_only"])),
+            probatio.Optional("local_camera_entity",default=defaults.get("local_camera_entity","")):str,
             probatio.Optional("local_stream",default=defaults.get("local_stream","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
         }))
