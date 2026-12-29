@@ -114,6 +114,7 @@ class DeviceListener(SharingDeviceListener):
             online=bool(device.online)
             @callback
             def apply():
+                if isinstance(self.manager.raw,BorrowedManager) and not self.manager.raw.cloud_ready:return
                 owned.online=online
                 self.manager.runtime.ingest_cloud(owned,snapshot)
             self.hass.add_job(apply)
@@ -164,6 +165,7 @@ class DeviceListener(SharingDeviceListener):
     def async_remove_device(self, device_id: str) -> None:
         """Remove device from Home Assistant."""
         if hasattr(self.manager,"runtime") and isinstance(self.manager.raw,BorrowedManager):
+            if self.manager.raw.raw is None:return
             if device_id not in self.manager.raw.raw.device_map:
                 self.manager.raw.device_map.pop(device_id,None)
         device_registry = dr.async_get(self.hass)

@@ -10,6 +10,7 @@ from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowRe
 from homeassistant.helpers import selector
 
 from .local_runtime import CONF_NATIVE_ENTRY, CONF_INCLUDE_CLOUD_ONLY, CONF_CLOUD_FALLBACK, CONF_CLOUD_VIDEO, CONF_DEVICE_OPTIONS, CONF_LOCAL_HOST, CONF_PROTOCOL, CONF_MODE, Target, ALLOWED_PROTOCOLS
+from .offline_catalogue import CONF_OFFLINE_STARTUP
 from .const import (
     CONF_ENDPOINT,
     CONF_TERMINAL_ID,
@@ -257,6 +258,7 @@ class HybridOptionsFlow(OptionsFlow):
             probatio.Required(CONF_INCLUDE_CLOUD_ONLY,default=options.get(CONF_INCLUDE_CLOUD_ONLY,False)):bool,
             probatio.Required(CONF_CLOUD_FALLBACK,default=options.get(CONF_CLOUD_FALLBACK,True)):bool,
             probatio.Required(CONF_CLOUD_VIDEO,default=options.get(CONF_CLOUD_VIDEO,False)):bool,
+            probatio.Required(CONF_OFFLINE_STARTUP,default=options.get(CONF_OFFLINE_STARTUP,True)):bool,
         }))
 
     async def async_step_device(self,user_input=None):
@@ -336,7 +338,7 @@ class HybridOptionsFlow(OptionsFlow):
         return self.async_show_form(step_id="onvif_credentials",errors=errors,data_schema=probatio.Schema({
             probatio.Required("port",default=getattr(self,"onvif_port",80)):int,
             probatio.Optional("username",default="admin"):str,
-            probatio.Optional("password",default=""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+            probatio.Optional(probatio.Secret("password"),default=""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
         }))
 
     async def async_step_view_onvif_credentials(self,user_input=None):
@@ -349,12 +351,12 @@ class HybridOptionsFlow(OptionsFlow):
         if native:
             return self.async_show_form(step_id="view_onvif_credentials",data_schema=probatio.Schema({
                 probatio.Optional("username",default=native.data.get("username","")):str,
-                probatio.Optional("password",default=native.data.get("password","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+                probatio.Optional(probatio.Secret("password"),default=native.data.get("password","")):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
             }))
         # No password is known/retrievable for an unconfigured camera. Give
         # the admin an actual random default to set on their camera.
         return self.async_show_form(step_id="generate_onvif_password",data_schema=probatio.Schema({
-            probatio.Optional("password",default=generate_password()):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
+            probatio.Optional(probatio.Secret("password"),default=generate_password()):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD))
         }))
 
     async def async_step_generate_onvif_password(self,user_input=None):
@@ -392,6 +394,8 @@ class HybridOptionsFlow(OptionsFlow):
                     # complete native setup/reconfigure.
                     return self.async_show_form(step_id="secure_onvif_reconnect")
                 elif outcome is not None:
+                    if sess.onvif_rollback_verified is False:
+                        return self.async_show_form(step_id="secure_onvif_check_disabled")
                     errors["base"]={
                         PasswordOutcome.INVALID_CURRENT:"onvif_old_password",
                         PasswordOutcome.INVALID_FORMAT:"invalid_password",
@@ -403,8 +407,8 @@ class HybridOptionsFlow(OptionsFlow):
         return self.async_show_form(step_id="secure_onvif",errors=errors,data_schema=probatio.Schema({
             probatio.Optional("username",default=native.data.get("username","admin") if native else "admin"):str,
             probatio.Required("port",default=int(native.data.get("port",80)) if native else 80):int,
-            probatio.Optional("current_password",default=native.data.get("password","") if native else ""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
-            probatio.Required("new_password",default=self.generated_new_password):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            probatio.Optional(probatio.Secret("current_password"),default=native.data.get("password","") if native else ""):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
+            probatio.Required(probatio.Secret("new_password"),default=self.generated_new_password):selector.TextSelector(selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)),
             probatio.Required("confirm",default=False):bool
         }))
 
@@ -415,6 +419,9 @@ class HybridOptionsFlow(OptionsFlow):
         return await self.async_step_camera_menu()
 
     async def async_step_secure_onvif_unknown(self,user_input=None):
+        return await self.async_step_camera_menu()
+
+    async def async_step_secure_onvif_check_disabled(self,user_input=None):
         return await self.async_step_camera_menu()
 
     async def async_step_local_endpoint(self,user_input=None):

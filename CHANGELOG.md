@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.4 (development, isolated testing)
+
+- Offline restart support for standalone and linked native accounts using an opt-out, private, account-bound catalogue of authenticated local devices and their LAN keys. No cloud credentials, raw state or camera passwords are cached.
+- Local sessions continue during a linked-account outage; cloud recovery reattaches the account. Standalone accounts retry in the background without repeatedly dropping local sessions.
+- More explicit ONVIF credential redaction and confirmed rollback state, and an automatic camera endpoint suggestion without opening a competing camera session.
+- Actual Home Assistant fixture verifies cloud loss/reload/recovery, cache account binding and opt-out deletion, secure ONVIF confirmation, password result and local readback.
+
 ## 0.1.3 (development, isolated testing)
 
 - Guided ONVIF matching by verified address, native onboarding and local profile selection.

@@ -5,6 +5,8 @@ in the native ONVIF configuration entry, not Tuya Hybrid options or logs.
 """
 from __future__ import annotations
 import asyncio
+import logging
+from contextlib import contextmanager
 import secrets
 import string
 
@@ -48,6 +50,24 @@ def matching_cameras(hass,host):
             choices.append((entity.entity_id,state.attributes.get("friendly_name",entity.entity_id)))
     return sorted(choices)
 
+class _CredentialLogGuard(logging.Filter):
+    def filter(self,record):
+        # The native ONVIF config flow's DEBUG message can include its full
+        # configuration dictionary. Preserve the fact of the probe, not secret
+        # credentials. Other diagnostics and log levels are unaffected.
+        if isinstance(record.msg,str) and record.msg.startswith("Fetching profiles from ONVIF device"):
+            record.msg="Fetching ONVIF device profiles (credentials omitted)"
+            record.args=()
+        return True
+
+@contextmanager
+def protected_native_log():
+    logger=logging.getLogger("homeassistant.components.onvif.config_flow")
+    guard=_CredentialLogGuard()
+    logger.addFilter(guard)
+    try:yield
+    finally:logger.removeFilter(guard)
+
 
 async def setup_native_onvif(hass,host,port,username,password):
     """Ask the native config flow to validate and create the ONVIF entry."""
@@ -59,7 +79,8 @@ async def setup_native_onvif(hass,host,port,username,password):
         if result.get("step_id")!="user":return []
         result=await flow.async_configure(flow_id,{"auto":False})
         if result.get("step_id")!="configure":return []
-        result=await flow.async_configure(flow_id,{"host":host,"port":port,"username":username,"password":password})
+        with protected_native_log():
+            result=await flow.async_configure(flow_id,{"host":host,"port":port,"username":username,"password":password})
         if result.get("type")=="form":return []
         flow_id=None
         # Native creation/reconfiguration can register entities asynchronously.
@@ -94,7 +115,8 @@ async def reconfigure_native_onvif(hass,entry,host,port,username,password):
         result=await flow.async_init("onvif",context={"source":"reconfigure","entry_id":entry.entry_id})
         flow_id=result.get("flow_id")
         if result.get("step_id")!="reconfigure":return []
-        result=await flow.async_configure(flow_id,{"host":host,"port":port,"username":username,"password":password})
+        with protected_native_log():
+            result=await flow.async_configure(flow_id,{"host":host,"port":port,"username":username,"password":password})
         if result.get("type")!="abort" or result.get("reason")!="reconfigure_successful":return []
         flow_id=None
         for _ in range(8):

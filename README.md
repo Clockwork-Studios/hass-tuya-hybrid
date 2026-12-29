@@ -12,6 +12,10 @@ Open Settings → Marketplace → Add from link, and add `Clockwork-Studios/hass
 
 Select an existing native account (recommended for side-by-side testing) or sign in with Smart Life/Tuya Smart using its QR code. In the integration's options, configure whether to include cloud-only devices, permit fallback, permit cloud camera video, and manually specify private LAN endpoints when discovery is unavailable. A reviewed SC013HA camera profile can reuse an explicitly matching existing LocalTuya endpoint while retaining an existing ONVIF stream. Installing the integration does not enable ONVIF or change camera credentials.
 
+Offline startup is optional (enabled by default). Only previously authenticated devices and their local keys are stored in Home Assistant’s private configuration storage, bound to the selected account. Cloud tokens, camera passwords, and last reported sensor values are not copied into this offline catalogue. Disabling the option removes the key catalogue. Existing local sessions continue during cloud outages; devices that need cloud remain unavailable until it returns.
+
+The camera setup menu can match existing ONVIF profiles by verified local address, or use the native Home Assistant ONVIF setup. Existing native ONVIF credentials can be viewed/copied by an administrator. On explicitly supported camera firmware, Secure ONVIF can generate an independent random password and provision it after explicit confirmation; the camera must confirm the change and authenticate using the new credential. Physical password-rotation testing is still pending; save the new password before using the feature.
+
 Avoid simultaneous independent local clients on devices that only accept one LAN connection. Keep the original integration installed until the migration has been tested against your devices and automations.
 
 ## Acknowledgments and licensing

@@ -15,6 +15,7 @@ from .hybrid_state import HybridState
 from .native_strategy import RawSchema, StrategyMap, build_strategy_map, bounded_object, get, type_name
 from .native_account_adapter import NativeCloudSender
 from .local_profiles import explicit_profile
+from .offline_catalogue import CONF_OFFLINE_STARTUP, snapshot_device, cache_envelope, account_binding
 from .onvif_provision import supports_provisioning,encode_password_change,parse_password_response,PasswordOutcome
 from .const import TUYA_HA_SIGNAL_UPDATE_ENTITY
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -95,6 +96,7 @@ class Session:
     last_error:str|None=None
     camera_reply:Any=None
     camera_reply_event:Any=None
+    onvif_rollback_verified:bool|None=None
 
     def record_raw(self,status):
         if supports_provisioning(self.device):
@@ -208,6 +210,7 @@ class Session:
         Call only from the confirmed admin setup flow; never as discovery.
         """
         payload=encode_password_change(current,new,self.device.id)
+        self.onvif_rollback_verified=None
         async with self.lock:
             if not await self.ensure() or not self.onvif_provisioning_available():
                 return PasswordOutcome.UNKNOWN
@@ -243,12 +246,15 @@ class Session:
                 self.camera_reply_event=None;self.camera_reply=None
                 if original is False and outcome!=PasswordOutcome.CHANGED:
                     # Restore the previous disabled ONVIF state if securing a
-                    # newly enabled endpoint could not be verified.
+                    # newly enabled endpoint could not be verified. Report
+                    # uncertainty if a fresh read cannot prove rollback.
+                    self.onvif_rollback_verified=False
                     try:
                         fresh=self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
                         if fresh.get("237",fresh.get(237)) is True:
                             await asyncio.wait_for(self.protocol.set_dps({"237":False}),8)
-                            self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                            fresh=self.record_raw(await asyncio.wait_for(self.protocol.status_fresh(),8))
+                        self.onvif_rollback_verified=fresh.get("237",fresh.get(237)) is False
                     except Exception:pass
     async def close_protocol(self):
         proto=self.protocol;self.protocol=None;self.mapping=None;self.last_read=0
@@ -263,13 +269,17 @@ class Session:
 
 
 class HybridRuntime:
-    def __init__(self,hass,entry,manager):
+    def __init__(self,hass,entry,manager,offline_store=None):
         self.hass=hass;self.entry=entry;self.manager=manager
         self.targets={};self.sessions={};self.states={};self.locks={}
         self.discovery=None;self.poller=None;self.stopped=False;self.last_discovery=0
         self.verified_targets={};self.announced=set();self.on_local_verified=None
-        self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets")
-        self.cleanup_task=None;self.prune_removed=0;self.prune_completed=False;self.prune_protected=0
+        self.store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True)
+        self.offline_store=offline_store or Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True)
+        self.offline_saved=set()
+        self.cache_binding=account_binding(getattr(manager,"source",entry))
+
+        self.cleanup_task=None;self.prune_removed=0;self.prune_completed=False;self.prune_protected=0;self.reconnect_task=None;self.cloud_reconnect_error=None
         for device in manager.device_map.values():
             self.ingest_cloud(device,dict(getattr(device,"status",{})),notify=False)
         for did,cfg in entry.options.get(CONF_DEVICE_OPTIONS,{}).items():
@@ -295,9 +305,33 @@ class HybridRuntime:
         self.verified_targets[did]=target
         if previous!=target:
             self.store.async_delay_save(lambda:{k:{"host":v.host,"protocol":v.protocol} for k,v in self.verified_targets.items()},3)
+        if self.cache_binding and self.entry.options.get(CONF_OFFLINE_STARTUP,True) and did not in self.offline_saved:
+            self.offline_saved.add(did)
+            self.offline_store.async_delay_save(self.cache_payload,3)
         if did not in self.announced and self.visible(device) and self.on_local_verified:
             self.announced.add(did)
             self.on_local_verified(device)
+
+    def offline_snapshot(self):
+        result={}
+        for did in self.verified_targets:
+            device=self.manager.device_map.get(did)
+            if device and (snapshot:=snapshot_device(device,self.local_key(device))):
+                result[did]=snapshot
+        return result
+
+    def cache_payload(self):
+        return cache_envelope(self.cache_binding,self.offline_snapshot())
+
+    def cloud_disconnected(self):
+        # Cloud authentication may be temporarily unavailable; do not stop
+        # already authenticated local sessions or their periodic reads.
+        for device in self.manager.device_map.values():
+            device.online=False
+            state=self.states.setdefault(device.id,HybridState())
+            keys=state.invalidate("cloud")
+            self.apply(device,keys)
+            self.notify(device.id,None)
 
     def policy(self,did):
         item=self.entry.options.get(CONF_DEVICE_OPTIONS,{}).get(did,{})
@@ -377,6 +411,7 @@ class HybridRuntime:
         if keys:self.notify(device.id,keys)
     def cloud_state_allowed(self,device):
         p=self.policy(device.id)
+        if not getattr(self.manager,"cloud_ready",True):return False
         return p.mode==Mode.CLOUD_ONLY or p.mode==Mode.LOCAL_FIRST and (p.cloud_fallback or (device.id not in self.verified_targets and p.include_cloud_only))
     def apply(self,device,keys):
         state=self.states.setdefault(device.id,HybridState());now=time.monotonic()
@@ -460,15 +495,24 @@ class HybridRuntime:
             async def local_send(values):
                 if not sess:return Receipt("local",Delivery.NOT_SENT,"No verified local target")
                 return await sess.send(values)
-            cloud=NativeCloudSender(device.id,self.manager.send_commands,self.hass.async_add_executor_job,lambda:bool(getattr(device,"online",False)))
+            cloud=NativeCloudSender(device.id,self.manager.send_commands,self.hass.async_add_executor_job,lambda:bool(getattr(device,"online",False) and getattr(self.manager,"cloud_ready",True)))
             router=Router(policy,sess.mapping.bindings if sess and sess.mapping else (),local_send,cloud,set(device.function))
-            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=device.id in self.verified_targets,cloud_capable=bool(getattr(device,"online",False)))
+            return await router.send([Command(x["code"],x["value"]) for x in commands],local_capable=device.id in self.verified_targets,cloud_capable=bool(getattr(device,"online",False) and getattr(self.manager,"cloud_ready",True)))
 
     async def close(self):
         self.stopped=True
         for did in self.states:
             async_dispatcher_send(self.hass,f"{TUYA_HA_SIGNAL_UPDATE_ENTITY}_{did}",None,None)
+        if self.cache_binding and self.entry.options.get(CONF_OFFLINE_STARTUP,True) and self.verified_targets:
+            try:await self.offline_store.async_save(self.cache_payload())
+            except Exception:_LOGGER.warning("Could not save the private local restart catalogue")
+        elif not self.entry.options.get(CONF_OFFLINE_STARTUP,True):
+            # Cancel any pending delayed writes when the user opts out.
+            await self.offline_store.async_remove()
         if self.discovery:self.discovery.close()
+        if self.reconnect_task:
+            self.reconnect_task.cancel()
+            self.reconnect_task=None
         if self.cleanup_task:
             self.cleanup_task()
             self.cleanup_task=None
@@ -482,21 +526,25 @@ class HybridRuntime:
 
 class BorrowedManager:
     """An owned device snapshot over a live official account, without copied tokens."""
-    def __init__(self, raw, source):
+    def __init__(self, raw, source, cached=None):
         self.raw=raw
         self.source=source
-        self.device_map={did:deepcopy(device) for did,device in list(raw.device_map.items())}
+        self.device_map={did:deepcopy(device) for did,device in list(raw.device_map.items())} if raw is not None else dict(cached or {})
         self.mq=None
+    @property
+    def cloud_ready(self):return self.raw is not None and self.source.state.value=="loaded"
     def refresh_mq(self):pass
-    def add_device_listener(self,listener):self.raw.add_device_listener(listener)
+    def add_device_listener(self,listener):
+        if self.raw is not None:self.raw.add_device_listener(listener)
     def remove_device_listener(self,listener):
+        if self.raw is None:return
         try:self.raw.remove_device_listener(listener)
         except KeyError:pass
     def send_commands(self,did,commands):
-        if self.source.state.value!="loaded":raise RuntimeError("Native account is unavailable")
+        if not self.cloud_ready:raise RuntimeError("Native account is unavailable")
         return self.raw.send_commands(did,commands)
     def get_device_stream_allocate(self,did,stream_type):
-        if self.source.state.value!="loaded":return None
+        if not self.cloud_ready:return None
         return self.raw.get_device_stream_allocate(did,stream_type)
 
 class HybridManager:

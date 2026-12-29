@@ -7,7 +7,7 @@ from tuya_sharing import Manager
 
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady,ConfigEntryAuthFailed
 from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
 from homeassistant.helpers.typing import ConfigType
 
@@ -23,8 +23,11 @@ from .const import (
 )
 from .coordinator import DeviceListener, TuyaConfigEntry
 from .local_runtime import BorrowedManager, HybridManager, HybridRuntime, CONF_NATIVE_ENTRY
+from .offline_catalogue import CONF_OFFLINE_STARTUP,bound_catalogue,account_binding
+from homeassistant.helpers.storage import Store
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+CLOUD_RECONNECT_DELAY=120
 
 # Suppress logs from the library, it logs unneeded on error
 logging.getLogger("tuya_sharing").setLevel(logging.CRITICAL)
@@ -40,20 +43,46 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     """Async setup hass config entry."""
     listener = DeviceListener(hass, entry)
     native_id=entry.data.get(CONF_NATIVE_ENTRY)
+    standalone_offline=False
+    auth_blocked=False
+    offline_store=Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True)
+    enabled=entry.options.get(CONF_OFFLINE_STARTUP,True)
+    if not enabled:await offline_store.async_remove()
     if native_id:
         source=hass.config_entries.async_get_entry(native_id)
-        if source is None or source.domain!="tuya" or source.state.value!="loaded":
-            raise ConfigEntryNotReady("Existing Tuya account must be loaded")
-        raw=getattr(getattr(source,"runtime_data",None),"manager",None)
-        if raw is None:raise ConfigEntryNotReady("Existing Tuya manager is unavailable")
-        listener.manager=BorrowedManager(raw,source)
+        if source is None or source.domain!="tuya":
+            await offline_store.async_remove()
+            raise ConfigEntryNotReady("Existing Tuya account was removed")
+        raw=getattr(getattr(source,"runtime_data",None),"manager",None) if source.state.value=="loaded" else None
+        if raw is None:
+            envelope=await offline_store.async_load() if enabled else None
+            cached=bound_catalogue(envelope,account_binding(source))
+            if envelope and envelope.get("account_binding")!=account_binding(source):await offline_store.async_remove()
+            if not cached:raise ConfigEntryNotReady("Existing Tuya account is not loaded; no verified offline catalogue")
+            listener.manager=BorrowedManager(None,source,cached)
+        else:
+            listener.manager=BorrowedManager(raw,source)
     else:
-        await hass.async_add_executor_job(listener.initialize)
+        try:
+            await hass.async_add_executor_job(listener.initialize)
+        except (ConfigEntryNotReady,ConfigEntryAuthFailed) as exc:
+            cached=bound_catalogue(await offline_store.async_load(),account_binding(entry)) if enabled else {}
+            if not cached:raise
+            standalone_offline=True
+            auth_blocked=isinstance(exc,ConfigEntryAuthFailed)
+            listener.manager=BorrowedManager(None,entry,cached)
+
+    # Invalidate a cache belonging to a previously linked account.
+    if enabled:
+        before=await offline_store.async_load()
+        binding=account_binding(source if native_id else entry)
+        if before and before.get("account_binding")!=binding:
+            await offline_store.async_remove()
 
     # Connection is successful, store the listener in runtime_data
     entry.runtime_data = listener
     raw_manager = listener.manager
-    runtime = HybridRuntime(hass, entry, raw_manager)
+    runtime = HybridRuntime(hass, entry, raw_manager,offline_store)
     await runtime.load_verified_targets()
     manager = HybridManager(raw_manager, runtime)
     listener.manager = manager
@@ -63,12 +92,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
         def source_changed():
             if source.state.value != "loaded":
                 raw_manager.remove_device_listener(listener)
-                if not runtime.stopped:
-                    hass.async_create_task(runtime.close())
-            elif runtime.stopped:
+                raw_manager.raw=None
+                runtime.cloud_disconnected()
+            elif raw_manager.raw is None and not runtime.stopped:
+                # Reattach fresh native SDK state when it returns; the
+                # authenticated local target catalogue survives the reload.
                 hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
         entry.async_on_unload(source.async_on_state_change(source_changed))
-    entry.async_on_unload(entry.add_update_listener(_async_reload))
+    # Token rotations update entry data; do not drop authenticated LAN
+    # sessions just because the SDK refreshed an account token.
+    last_options=dict(entry.options)
+    async def options_changed(hass,updated):
+        nonlocal last_options
+        current=dict(updated.options)
+        if current!=last_options:
+            last_options=current
+            await hass.config_entries.async_reload(updated.entry_id)
+    entry.async_on_unload(entry.add_update_listener(options_changed))
     # Cleanup device registry
     await cleanup_device_registry(hass, manager, entry)
 
@@ -121,6 +161,41 @@ async def async_setup_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> None
     # the device does not need to subscribe
     # So the subscription is here
     await hass.async_add_executor_job(manager.refresh_mq)
+
+    if standalone_offline:
+        runtime.cloud_reconnect_error="authentication" if auth_blocked else "unreachable"
+        if auth_blocked:
+            # Local-only operation remains available while the user reauthenticates.
+            entry.async_start_reauth(hass)
+        else:
+            async def recover_account():
+                import asyncio
+                while not runtime.stopped:
+                    await asyncio.sleep(CLOUD_RECONNECT_DELAY)
+                    if runtime.stopped:return
+                    candidate=DeviceListener(hass,entry)
+                    try:
+                        await hass.async_add_executor_job(candidate.initialize)
+                    except ConfigEntryAuthFailed:
+                        runtime.cloud_reconnect_error="authentication"
+                        entry.async_start_reauth(hass)
+                        return
+                    except ConfigEntryNotReady:
+                        continue
+                    except Exception:
+                        runtime.cloud_reconnect_error="unreachable"
+                        continue
+                    # A successful account cache fetch proves the cloud is
+                    # back. No MQ was started by initialize; discard this
+                    # probe manager and reload the entry only once to adopt
+                    # the actual account and its new device metadata.
+                    try:candidate.manager.remove_device_listener(candidate)
+                    except KeyError:pass
+                    if not runtime.stopped:
+                        runtime.reconnect_task=None
+                        hass.async_create_task(hass.config_entries.async_reload(entry.entry_id))
+                    return
+            runtime.reconnect_task=hass.async_create_background_task(recover_account(),"tuya_hybrid_cloud_reconnect")
 
     async def _async_stop_mq(event: Event) -> None:
         # Config entries are not unloaded on shutdown, and the MQ thread is
@@ -204,5 +279,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: TuyaConfigEntry) -> Non
 
     Experimental removal leaves the original account authorization untouched.
     """
-    # Experimental entry removal intentionally does not revoke account permissions.
-    return None
+    # Remove our private local-only key/target cache, not the native grant.
+    await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.verified_devices",private=True,atomic_writes=True).async_remove()
+    await Store(hass,1,f"tuya_hybrid.{entry.entry_id}.local_targets",private=True,atomic_writes=True).async_remove()

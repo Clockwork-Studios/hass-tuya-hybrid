@@ -170,12 +170,30 @@ async def main():
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
         print("HA native entity / local-control / fallback / unload smoke passed",flush=True)
+        # Standalone QR account also starts from only persisted, verified LAN
+        # identities when the network is down. The retry is background-only.
+        from homeassistant.exceptions import ConfigEntryNotReady
+        def temporarily_offline(_listener):raise ConfigEntryNotReady("synthetic cloud unreachable")
+        for p in (proto,plug,ac,camera):p.is_connected=True
+        with patch.object(coordinator.DeviceListener,"initialize",temporarily_offline):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await asyncio.sleep(.3);await hass.async_block_till_done()
+            off=entry.runtime_data.manager.runtime
+            assert not off.manager.cloud_ready and off.cloud_reconnect_error=="unreachable"
+            assert off.available(off.manager.device_map["fixture-device"])
+            assert (await off.send(off.manager.device_map["fixture-device"],[{"code":"switch_led","value":False}])).transport=="local"
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            print("Standalone QR account offline restart and background retry lifecycle verified",flush=True)
         # A loaded native integration is represented by its actual SDK interface.
         # No credentials are copied or added. Local entity writes must not mutate
         # the original SDK's live status dictionary.
-        source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",
+        source_callbacks=[]
+        def source_listener(fn):
+            source_callbacks.append(fn)
+            return lambda:source_callbacks.remove(fn) if fn in source_callbacks else None
+        source=SimpleNamespace(entry_id="native-fixture",domain="tuya",title="Native fixture",data={"token_info":{"uid":"synthetic-account"},"user_code":"synthetic-code"},
             state=SimpleNamespace(value="loaded"), runtime_data=SimpleNamespace(manager=manager),
-            async_on_state_change=lambda fn: lambda:None)
+            async_on_state_change=source_listener)
         def onvif_entry(entry_id,host,password):
             return ConfigEntry(domain="onvif",entry_id=entry_id,title="Synthetic camera",data={"host":host,"port":835,"username":"admin","password":password},options={},source="user",unique_id=entry_id,version=1,minor_version=1,discovery_keys=MappingProxyType({}),subentries_data=None,state=ConfigEntryState.LOADED)
         native_onvif=onvif_entry("onvif-fixture-local","192.168.0.126","SyntheticExisting927")
@@ -237,7 +255,7 @@ async def main():
             assert sess.onvif_provisioning_available()
             camera.rotate_fail=True
             assert (await sess.provision_onvif("old","SyntheticSecurePass927")).value=="incorrect_current_password"
-            assert camera.values["237"] is False
+            assert camera.values["237"] is False and sess.onvif_rollback_verified is True
             assert camera.calls==[{"237":True},{"239":"redacted"},{"237":False}]
             camera.calls.clear();camera.rotate_fail=False
             assert (await sess.provision_onvif("old","SyntheticSecurePass927")).value=="changed"
@@ -248,6 +266,9 @@ async def main():
             # discovery, explicit credential view, and confirmed provisioning.
             from custom_components.tuya_hybrid import onvif_wizard
             from unittest.mock import AsyncMock
+            record=logging.LogRecord("homeassistant.components.onvif.config_flow",logging.DEBUG,"fixture",0,"Fetching profiles from ONVIF device %s",("SyntheticHiddenPassword927",),None)
+            onvif_wizard._CredentialLogGuard().filter(record)
+            assert "SyntheticHiddenPassword927" not in record.getMessage()
             from homeassistant.helpers import entity_registry as er2
             registry=er2.async_get(hass)
             local=registry.async_get_or_create("camera","onvif","local-native-profile",config_entry=native_onvif,suggested_object_id="fixture_local_profile")
@@ -292,8 +313,49 @@ async def main():
             assert "SyntheticSecurePass928" not in repr(dict(borrowed.options))
             print("ONVIF GUI exact-host auto-link, credential viewing, explicit consent and native reconnect verified",flush=True)
             await asyncio.sleep(0.3);await hass.async_block_till_done()
+            # A borrowed native account can temporarily unload/offline while
+            # Hybrid's already verified local sessions remain operational.
+            runtime=borrowed.runtime_data.manager.runtime
+            owning_devices=borrowed.runtime_data.manager.device_map
+            source.state.value="not_loaded"
+            for fn in list(source_callbacks):fn()
+            await hass.async_block_till_done()
+            assert not runtime.stopped and not manager.listeners
+            assert runtime.local_capable(owning_devices["fixture-device"])
+            assert runtime.available(owning_devices["fixture-device"])
+            assert (await runtime.send(owning_devices["fixture-device"],[{"code":"switch_led","value":True}])).transport=="local"
+            # Unload saves a private catalogue (not cloud tokens, raw values,
+            # camera passwords), then reload while the source is still offline.
             assert await hass.config_entries.async_unload(borrowed.entry_id)
-            assert not manager.listeners
+            from homeassistant.helpers.storage import Store
+            cached=await Store(hass,1,f"tuya_hybrid.{borrowed.entry_id}.verified_devices",private=True).async_load()
+            from custom_components.tuya_hybrid.offline_catalogue import bound_catalogue,account_binding
+            assert not bound_catalogue(cached,"different-account")
+            assert bound_catalogue(cached,account_binding(source))
+            assert "fixture-device" in cached["devices"] and "fixture-remote" not in cached["devices"]
+            for record in cached["devices"].values():
+                assert "status" not in record and "token_info" not in record and "password" not in record
+            for p in (proto,plug,ac,camera):p.is_connected=True
+            assert await hass.config_entries.async_setup(borrowed.entry_id)
+            await asyncio.sleep(.4);await hass.async_block_till_done()
+            off=borrowed.runtime_data.manager.runtime
+            recovered=borrowed.runtime_data.manager.device_map["fixture-device"]
+            assert not off.manager.cloud_ready and off.available(recovered) and not manager.listeners
+            assert (await off.send(recovered,[{"code":"switch_led","value":False}])).transport=="local"
+            source.state.value="loaded"
+            for fn in list(source_callbacks):fn()
+            await asyncio.sleep(.5);await hass.async_block_till_done()
+            assert borrowed.runtime_data.manager.runtime.manager.cloud_ready
+            assert len(manager.listeners)==1
+            # Opt-out must erase old private cached keys, including any delayed save.
+            f=await hass.config_entries.options.async_init(borrowed.entry_id)
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"next_step_id":"general"})
+            f=await hass.config_entries.options.async_configure(f["flow_id"],{"include_cloud_only":False,"cloud_fallback":False,"cloud_video":False,"offline_startup":False})
+            assert f["type"]=="create_entry"
+            await asyncio.sleep(.4);await hass.async_block_till_done()
+            assert await Store(hass,1,f"tuya_hybrid.{borrowed.entry_id}.verified_devices",private=True).async_load() is None
+            assert await hass.config_entries.async_unload(borrowed.entry_id)
+            print("Borrowed account remains local during cloud outage and reloads with only verified private keys",flush=True)
             print("Borrowed account: QR-free setup, independent state, local write and detach verified",flush=True)
         await hass.async_stop()
 if __name__=="__main__":

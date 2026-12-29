@@ -1568,7 +1568,8 @@
         "data": {
           "include_cloud_only": "Include cloud-only devices",
           "cloud_fallback": "Allow cloud control fallback when local route unavailable",
-          "cloud_video": "Allow cloud camera video"
+          "cloud_video": "Allow cloud camera video",
+          "offline_startup": "Allow offline startup by retaining private verified LAN device keys"
         }
       },
       "device": {
@@ -1625,7 +1626,7 @@
         "description": "Copy the existing password for another trusted local application. Editing these fields does not change the camera; return to setup for credential changes.",
         "data": {
           "username": "Username",
-          "password": "Existing password"
+          "password": "Stored native ONVIF password"
         }
       },
       "generate_onvif_password": {
@@ -1657,6 +1658,10 @@
       "secure_onvif_unknown": {
         "title": "Password change not confirmed",
         "description": "The camera did not confirm the operation. Try the saved new password through ONVIF before making any further changes. No password write was repeated."
+      },
+      "secure_onvif_check_disabled": {
+        "title": "Check camera ONVIF state",
+        "description": "The provisioning attempt was not confirmed and we could not verify that the newly enabled ONVIF service was disabled again. Check it in the camera settings. Keep your saved password and do not blindly repeat a password change."
       }
     },
     "error": {
